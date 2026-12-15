@@ -219,7 +219,7 @@ impl DatasourceProvider for MySqlProvider {
         // Execute with timeout
         let query_result = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_QUERY,
-            sqlx::query(paginated_sql).fetch_all(&self.pool),
+            sqlx::query(sqlx::AssertSqlSafe(paginated_sql.as_str())).fetch_all(&self.pool),
         )
         .await;
 
@@ -316,7 +316,7 @@ impl DatasourceProvider for MySqlProvider {
 
         let result = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_DRY_RUN,
-            sqlx::query(&explain_sql).fetch_all(&self.pool),
+            sqlx::query(sqlx::AssertSqlSafe(explain_sql.as_str())).fetch_all(&self.pool),
         )
         .await;
 
@@ -368,7 +368,7 @@ impl DatasourceProvider for MySqlProvider {
         let (tx, stream) = super::sqlx_common::make_arrow_stream_channel();
 
         tokio::spawn(async move {
-            let row_stream = sqlx::query(&paginated_sql).fetch(&pool);
+            let row_stream = sqlx::query(sqlx::AssertSqlSafe(paginated_sql)).fetch(&pool);
             super::sqlx_common::drive_sqlx_stream_arrow(
                 tx,
                 row_stream,
@@ -502,7 +502,7 @@ async fn get_total_count(pool: &MySqlPool, sql: &str) -> Option<i64> {
 
     match tokio::time::timeout(
         crate::DATASOURCE_TIMEOUT_QUERY,
-        sqlx::query_scalar::<_, i64>(&count_sql).fetch_one(pool),
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str())).fetch_one(pool),
     )
     .await
     {
