@@ -699,30 +699,36 @@ impl CachedToken {
     }
 }
 
-type TokenSlot = Arc<tokio::sync::Mutex<Option<CachedToken>>>;
+/// One credential's cached token. `refresh` serializes refreshes; `cached` is
+/// only ever held for an instant, so an eviction never waits on (or is skipped
+/// because of) a refresh in progress.
+#[derive(Default)]
+struct TokenSlot {
+    refresh: tokio::sync::Mutex<()>,
+    cached: Mutex<Option<CachedToken>>,
+}
 
 /// One slot per credential. The map lock is held only to find or insert a
 /// slot; a refresh runs under that slot's own async lock, so concurrent
 /// requests for one credential make one refresh and a slow refresh never
 /// blocks another credential.
-static ADC_TOKENS: LazyLock<Mutex<HashMap<AdcCacheKey, TokenSlot>>> =
+static ADC_TOKENS: LazyLock<Mutex<HashMap<AdcCacheKey, Arc<TokenSlot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Drop a credential's cached token because Google answered 401 for
 /// `rejected`. Only that token is dropped: a newer one already cached for the
-/// credential is kept, and a slot that is being refreshed right now is left
-/// alone (the refresh replaces the token).
+/// credential is kept.
 pub(crate) fn evict(key: &AdcCacheKey, rejected: &str) {
     let slot = ADC_TOKENS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(key)
         .cloned();
-    if let Some(slot) = slot
-        && let Ok(mut guard) = slot.try_lock()
-        && guard.as_ref().is_some_and(|c| c.access.token == rejected)
-    {
-        *guard = None;
+    if let Some(slot) = slot {
+        let mut cached = slot.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if cached.as_ref().is_some_and(|c| c.access.token == rejected) {
+            *cached = None;
+        }
     }
 }
 
@@ -739,15 +745,21 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Fresh, Error>>,
 {
-    let slot: TokenSlot = ADC_TOKENS
+    let slot: Arc<TokenSlot> = ADC_TOKENS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entry(key.clone())
         .or_default()
         .clone();
-    let mut guard = slot.lock().await;
+    let _refreshing = slot.refresh.lock().await;
 
-    if let Some(cached) = guard.as_ref().filter(|c| c.is_fresh()) {
+    if let Some(cached) = slot
+        .cached
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|c| c.is_fresh())
+    {
         return Ok(ResolvedAdc {
             access: cached.access.clone(),
             credential_project: cached.credential_project.clone(),
@@ -761,7 +773,7 @@ where
         quota_project: fresh.quota_project,
     };
     // A lifetime too large to represent is never cached.
-    *guard = Instant::now()
+    *slot.cached.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now()
         .checked_add(fresh.expires_in)
         .map(|expires_at| CachedToken {
             access: access.clone(),

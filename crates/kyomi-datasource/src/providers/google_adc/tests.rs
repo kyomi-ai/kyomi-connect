@@ -170,6 +170,16 @@ fn endpoints(server: &MockServer) -> AdcEndpoints {
     AdcEndpoints::for_tests(&format!("{}/token", server.uri()), &server.uri())
 }
 
+async fn token_requests(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("recording")
+        .iter()
+        .filter(|r| r.url.path() == "/token")
+        .count()
+}
+
 async fn request_count(server: &MockServer) -> usize {
     server.received_requests().await.expect("recording").len()
 }
@@ -1309,9 +1319,8 @@ async fn billing_project_order_for_adc() {
         let provider = adc_provider(&server, adc_config(config), credentials)
             .await
             .expect("provider");
-        assert_eq!(
+        assert!(
             format!("{provider:?}").contains(&format!("billing_project: \"{expected}\"")),
-            true,
             "{expected}"
         );
     }
@@ -1708,10 +1717,19 @@ async fn a_401_with_a_body_that_is_not_json_still_gives_the_expired_login_messag
         message(&provider.test_connection().await.expect_err("401")),
         EXPIRED
     );
+    // The rejected token was evicted: the next provider refreshes again.
+    adc_provider(
+        &server,
+        adc_config(json!({"billing_project": "bill"})),
+        json!({}),
+    )
+    .await
+    .expect("provider again");
     assert_eq!(
         message(&provider.list_projects().await.expect_err("401")),
         EXPIRED
     );
+    assert_eq!(token_requests(&server).await, 2);
 }
 
 #[tokio::test]

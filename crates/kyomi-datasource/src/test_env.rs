@@ -46,6 +46,7 @@ impl EnvVarGuard {
     }
 
     /// Set `key` to `value` for the lifetime of this guard.
+    #[cfg(feature = "bigquery")]
     pub(crate) fn set(mut self, key: &str, value: &str) -> Self {
         self.record_prior(key);
         // SAFETY: `_lock` is held for this guard's whole lifetime and every
