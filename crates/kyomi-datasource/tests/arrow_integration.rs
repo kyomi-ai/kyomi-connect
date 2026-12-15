@@ -162,6 +162,32 @@ async fn postgres_arrow_timestamps() {
 
 #[tokio::test]
 #[ignore = "requires MySQL test container on port 3308"]
+async fn mysql_connection_collation_is_utf8mb4_unicode_ci() {
+    let config = json!({"host": "127.0.0.1", "port": 3308, "database": "test_db"});
+    let credentials = json!({"username": "test_user", "password": "test_password"});
+    let provider = create_test_provider("mysql", config, credentials).await;
+    let result = provider
+        .execute_query(
+            "SELECT CAST(@@collation_connection AS CHAR) AS c, CAST(@@character_set_client AS CHAR) AS s",
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let batch = result.record_batch.expect("record batch");
+    let col = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("collation column");
+    assert_eq!(col.value(0), "utf8mb4_unicode_ci");
+    provider.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires MySQL test container on port 3308"]
 async fn mysql_arrow_timestamps() {
     let config = json!({
         "host": "127.0.0.1",
