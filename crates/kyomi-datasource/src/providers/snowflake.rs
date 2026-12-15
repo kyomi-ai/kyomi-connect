@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use regex::Regex;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::pkcs8::EncodePublicKey;
@@ -1149,7 +1149,7 @@ fn generate_keypair_jwt(
 fn parse_rsa_private_key(
     pem_str: &str,
     passphrase: Option<&str>,
-) -> kyomi_connect_protocol::Result<RsaPrivateKey> {
+) -> kyomi_connect_protocol::Result<PrivateKey> {
     let trimmed = pem_str.trim();
 
     if trimmed.contains("ENCRYPTED PRIVATE KEY") {
@@ -1157,15 +1157,15 @@ fn parse_rsa_private_key(
         let password = passphrase.ok_or_else(|| {
             Error::Provider("Private key is encrypted but no passphrase was provided".into())
         })?;
-        RsaPrivateKey::from_pkcs8_encrypted_pem(trimmed, password)
+        PrivateKey::from_pkcs8_encrypted_pem(trimmed, password)
             .map_err(|e| Error::Internal(format!("Failed to decrypt PKCS#8 private key: {e}")))
     } else if trimmed.contains("RSA PRIVATE KEY") {
         // PKCS#1 (traditional RSA format)
-        RsaPrivateKey::from_pkcs1_pem(trimmed)
+        PrivateKey::from_pkcs1_pem(trimmed)
             .map_err(|e| Error::Internal(format!("Failed to parse PKCS#1 RSA private key: {e}")))
     } else {
         // Unencrypted PKCS#8 format
-        RsaPrivateKey::from_pkcs8_pem(trimmed)
+        PrivateKey::from_pkcs8_pem(trimmed)
             .map_err(|e| Error::Internal(format!("Failed to parse PKCS#8 private key: {e}")))
     }
 }
@@ -1180,7 +1180,7 @@ fn parse_rsa_private_key(
 /// openssl rsa -pubin -in rsa_key.pub -outform DER | openssl dgst -sha256 -binary | openssl enc -base64
 /// ```
 fn compute_public_key_fingerprint(
-    private_key: &RsaPrivateKey,
+    private_key: &PrivateKey,
 ) -> kyomi_connect_protocol::Result<String> {
     let public_key = private_key.to_public_key();
 
@@ -1216,7 +1216,7 @@ fn build_qualified_name(account: &str, username: &str) -> String {
 /// PEM format, but if the original key was encrypted or in PKCS#1 format,
 /// we need to convert it after parsing.
 fn export_unencrypted_pkcs8_pem(
-    private_key: &RsaPrivateKey,
+    private_key: &PrivateKey,
 ) -> kyomi_connect_protocol::Result<String> {
     use rsa::pkcs8::EncodePrivateKey;
 
@@ -1539,7 +1539,7 @@ hAll+dkyiLjrpRPDdwQ5Stv5rw==
 
     #[test]
     fn compute_public_key_fingerprint_is_deterministic() {
-        let key = RsaPrivateKey::from_pkcs8_pem(TEST_PRIVATE_KEY_PKCS8).expect("parse test key");
+        let key = PrivateKey::from_pkcs8_pem(TEST_PRIVATE_KEY_PKCS8).expect("parse test key");
 
         let fp1 = compute_public_key_fingerprint(&key).expect("fingerprint 1");
         let fp2 = compute_public_key_fingerprint(&key).expect("fingerprint 2");
@@ -1556,7 +1556,7 @@ hAll+dkyiLjrpRPDdwQ5Stv5rw==
         // Verify the fingerprint exactly matches the value computed by openssl:
         //   openssl rsa -in key.pem -pubout -outform DER 2>/dev/null \
         //     | openssl dgst -sha256 -binary | openssl enc -base64
-        let key = RsaPrivateKey::from_pkcs8_pem(TEST_PRIVATE_KEY_PKCS8).expect("parse test key");
+        let key = PrivateKey::from_pkcs8_pem(TEST_PRIVATE_KEY_PKCS8).expect("parse test key");
 
         let fp = compute_public_key_fingerprint(&key).expect("fingerprint");
 
@@ -1603,12 +1603,109 @@ hAll+dkyiLjrpRPDdwQ5Stv5rw==
         );
     }
 
+    /// `TEST_PRIVATE_KEY_PKCS8`, encrypted with passphrase `hunter42` (AES-256-CBC, PBKDF2).
+    const TEST_PRIVATE_KEY_PKCS8_ENCRYPTED: &str = "\
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIIFNTBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQQ9xofCx00ihbmj//
+T0TY3QICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEECYFlEIFaTOvtm0A
+rJ9G2s8EggTQK8hSHej98+rrYBKaXVKRLxGkV13TUftotDoGO1FRAoW8bFdvS6Wf
+DmtH9i+Ls+GO7NnTkb1KVqaOxqRaiEaj75qjnU3tWK13ihNOnWKGIQ4wTg7ywzpw
+Edf0q4gLf/5ouy4xhFJSNhr3BjFUOA+CsPuuKD9lSpaaWmzvJlpZqgKLpblpiCMg
+iU2rAFZw1egtPCra/h7U67uk/5ld0aJSPT/PF3+sRLhG4aD6coRZULWWKBPhmFDJ
+rntRL4JjQZ4EUCpA7X23c/HGXRv4OLqfWSJSU27MrQcR32xZefxFy5rLruUC+4Gy
+44+OhqqVT+H7auEJX6qbNTIww5hnols1frVvHUxmYbAokF5FbKFaNegomglQ6OFo
+0/EFhp2cvSIjGtwyN6fdBz5jr7vultvase+hFmUy+GPo/jwPLdxNXbn0Cku4nFp1
+4IU4O/WSUdoxG3HS7E7Ek9BBKWrA8lHc8YnfjXVhzvbRmaR5dDww2QL1b+d++MDR
+72/o3xuuNM8C5J8j/VwtR5vGZA3W3ayuRTAUxrsH+ZDxiMg2jXqJDnzitNyQObLk
+0gQDFpLoAbbzrG6gOLy0CBVtwAy5NWuxi+l8+LespxKUFw9tOFUb6DNm8CwH7TiG
+bUNR1HyVX/Nb0Q9w6EiVSo5YTLsYQHGBzLjJDDHJCu4xCk0WKnjLpCiOJc1Y+mtk
+3vR0C336E+URc/5CjvgvGuKdDF3x6coXqJWoAgY7XTZYP7uVc3Tl6wgbaGE7f7qZ
+KrGR1c+13nTZX0sWTsReDdimYG1H8Jb1ROku6XKba/5PXCIt4UwYKjs9GNSu4Twp
+YaiSOh5D4bCsrYwD6/zm698DbZVxMWNjSqsjGa6C/LeO+joI/NXruWu3uBi1LeQb
+k/zhbxr9ZjtcYu9OUsBGOmXG9pvM/i+vL9ogpGObBM9LqktMleZKFprELaSVvpvw
+W+/8YByQRsljLRnsZDDEz2nZtFUGsGdjKi8PqhMWlYfAIu3wVKeKAEyHsDG3UGJW
+HxzH5wFUmGvqpo5gzqi5PU75gI76dWJR1TJGxEwVLm6N+i8S/FzfZhX+xW3fqleJ
+evdYyOxGKJJWHHJHL4H4jZSUJd2ueGAky6K6dHEtY+tOjDTu/n8Ugw0Lw2LZ8X/B
+tGECsx6xAgSk1tp4qEtCzl5A0+SAetlK+BzSTyIPjZScJTil6sPqPtmk70noD6vT
+JLl6gUaEEgorqIfhs+47vvnuJDvDK8Sh0fKILTY89JhwMLgq2gJP9QfCjtkQANrC
+urVbsVPvpS/PRsr3QFkVaEX6B58/C1AA4Q8LGRx2+pNLUUx2x6AbzlKpTy699aIl
+RTC/6yHBbEE+Ld6V6PpkQ6QGFObxanOhjcjgzXqb2eTcFSbExJd26pV2WN+1CH8M
+pDTp4CCFdXphN9Qi4J7bpfZzRCL4kt0g5wKsSwJQ23pK2OM1F+CpZHlL0akEGZjy
+yNGgeYpMn4Gud9tnDvucB8aTDSizT+h654GQfzvJVpLekFlVwsWKVHFgKCEicUPy
+mUv9C3LeRXYdMcVVCiV7yV/JfeWNbCOT075DS777we8vG72GYydRxzzPxmIxTi2z
+bUav60gtkEI9lEL4Ye/3cNT1BBfVqfnnUxxcnz0IuTceCKOPZdxU/wY=
+-----END ENCRYPTED PRIVATE KEY-----\n";
+
+    /// `TEST_PRIVATE_KEY_PKCS8` in traditional PKCS#1 format.
+    const TEST_PRIVATE_KEY_PKCS1: &str = "\
+-----BEGIN RSA PRIVATE KEY-----
+MIIEpQIBAAKCAQEA1oR1+PIX8K1dD3Kg8VzW1SGymOk8zMEmA5j3Q13PXnk9ncCn
+rOJpi9/4EigfKnOeN0kYK3B0nDbbNgzlkJPmL1ZIpCLSEn6Tz5bLZjedVPaqoNlk
+ycRlvXuDL7JRNL+vTkEfaWQk7EO9oUbIexjLDShaOHQNWOEI2XpUxoiXYNAhhmFa
+e8PLkrhFXX2sXuYA/Rwb+FG0fpKicZ/NaIz+90Ppq9PBtSrhEQE75f6N3viELeRn
+fluiYhvlPt/bcq+VSxexiXbn10NdS7R+lkyO+LYDxP/tn3fQ5sk7Box1W/bx6dD0
+CukkGQqLtYYyNJamDes9eQ3BJcQtD/LoFeN6RwIDAQABAoIBAA1A180On/4Fp/c5
+XMosszUtxMv/tPrtf/y+6Z/m3tX2ZaEmcvWSc3Tp3Hi6s9o6lG7T/ENKylmQZhC7
+0T8SdCk+inRhllsAKP+tUFm7W+QQ7U/MvpZcpPCE/gDnYm8A3MLX8Sngvws90Cxz
+pBU+3eStNo3AVcbE+Hf/P9eYPsoDVOmjqXbsZgBB3MRAf4/fojx/uLbiYt/5oemP
+6MGwTTC45GLAKSOUA9ImBPQKDrMzfZe1BFE3JYHl91R4oleNXkRF/Dfjw351SSMT
+GqvAzkny9p8FkrGkQXuSHXyjo+6UFkkcRAHyoGiaSaW+Q1eeH0vYOX7av33epvYT
+rWzwVSECgYEA7Kc8L9VO2ajToCqnXq62Xr8208z2l4MMkXb/DFHC6VD7lJaAzs7y
+vTEDWoiaEMnM4VLzeqMNRZoro8PiZnCss6dK1BC2a1ZoxNi5YwnQycLRgVByriVK
+EX++paZ14lbqLoLj6v4CHDlSHdemfregqL4hzcfE4nCQ0L+ygoblX7ECgYEA6A31
+fO7LocP3a/jn5FS/6EmIIyTmimcqJMGcHl89/Aqt7cuhvBlsFhTbu20CMIASnKWK
+Twf6KeG0Xed8veUisf2QhFTneOKtemTt+QljC+mAEktRAxVWVKAozTgO83zslxGJ
+YnAQKwNFuOnUQH0O17HREKjcOgeTCA0Q0cL6r3cCgYEA52KEWIiJdgu6DyplRxAw
+Q+dV5jTLDk0V5syghx0SJCoIMboN6ycw84aOruBNMwj8h3shkNEH0vvwm0iVfm/A
+jE+PvFUy5zQvb/gvGwSn3f3b9kIAPwE6sG1krHZbYJh2lE9qJYOB8LKi9Ya6xb8p
+GJP+XUNr37MMBO7JzRG0B6ECgYEAhUtHYO0WISSc4fOG2FxqI7bhMTbICmY6CgUA
+dV3GEBneUIKws4hy0rhGg4GZSVy31C0upjjx1M7mOS54M+gDpvP86FaQ45ppha2m
+GG/w6e3FeDy1Gy1NeqzI4yC5TdnLWPdk0BuI3fwyN4ZxOl3bgcCNU6F7ZwXkyjIf
+IC58qv8CgYEA2OYjuE5l/5hlGk45TJhNKt1mfSk6RN/mtH+9e6QNqfwNb9zXAd9O
+1o0B77dpPd31dBHGHmZLWowhZdqKjzDYt1l78Y9/osqbIWuqbvrcjaHL4b3Q9Lsa
+X1kYRRe1fwgd81FuIxQXGas2WFUVn4QJZfnZMoi466UTw3cEOUrb+a8=
+-----END RSA PRIVATE KEY-----\n";
+
     // --- PEM key parsing ---
 
     #[test]
     fn parse_rsa_private_key_pkcs8_unencrypted() {
         let key = parse_rsa_private_key(TEST_PRIVATE_KEY_PKCS8, None);
         assert!(key.is_ok(), "Should parse unencrypted PKCS#8 key");
+    }
+
+    #[test]
+    fn parse_rsa_private_key_encrypted_pkcs8_with_passphrase() {
+        let encrypted = parse_rsa_private_key(TEST_PRIVATE_KEY_PKCS8_ENCRYPTED, Some("hunter42"))
+            .expect("encrypted PKCS#8 key must decrypt");
+        let plain = parse_rsa_private_key(TEST_PRIVATE_KEY_PKCS8, None).unwrap();
+        assert_eq!(
+            export_unencrypted_pkcs8_pem(&encrypted).unwrap(),
+            export_unencrypted_pkcs8_pem(&plain).unwrap(),
+            "decrypting must give the same key"
+        );
+    }
+
+    #[test]
+    fn parse_rsa_private_key_encrypted_pkcs8_with_wrong_passphrase() {
+        let err = parse_rsa_private_key(TEST_PRIVATE_KEY_PKCS8_ENCRYPTED, Some("wrong"))
+            .expect_err("wrong passphrase must fail");
+        assert!(
+            err.to_string()
+                .contains("Failed to decrypt PKCS#8 private key"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_rsa_private_key_pkcs1() {
+        let pkcs1 =
+            parse_rsa_private_key(TEST_PRIVATE_KEY_PKCS1, None).expect("PKCS#1 key must parse");
+        let plain = parse_rsa_private_key(TEST_PRIVATE_KEY_PKCS8, None).unwrap();
+        assert_eq!(
+            export_unencrypted_pkcs8_pem(&pkcs1).unwrap(),
+            export_unencrypted_pkcs8_pem(&plain).unwrap()
+        );
     }
 
     #[test]
