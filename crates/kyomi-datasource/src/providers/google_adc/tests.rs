@@ -204,7 +204,7 @@ const EXPIRED: &str = "Your gcloud application-default login has expired or been
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn authorized_user_refreshes_with_read_only_scopes() {
+async fn authorized_user_refreshes_for_cloud_platform_as_is() {
     let dir = TempDir::new();
     let server = token_server("tok-user", 3600).await;
     let file = authorized_user_json(json!({"quota_project_id": "quota-proj"}));
@@ -224,7 +224,7 @@ async fn authorized_user_refreshes_with_read_only_scopes() {
     assert_eq!(form["grant_type"], "refresh_token");
     assert_eq!(form["client_id"], "test-client-id");
     assert_eq!(form["client_secret"], "test-client-secret");
-    assert_eq!(form["scope"], SCOPES_SPACE);
+    assert_eq!(form["scope"], CLOUD_PLATFORM_SCOPE);
     let parsed: Value = serde_json::from_str(&file).expect("json");
     assert_eq!(
         form["refresh_token"],
@@ -295,7 +295,7 @@ async fn invalid_scope_tells_the_user_to_log_in_without_custom_scopes() {
 
     assert_eq!(
         expect_err(resolve(&client(), &endpoints(&server)).await),
-        "Your gcloud application-default login doesn't include the access Kyomi needs (BigQuery read and project list). Run `gcloud auth application-default login` again without custom scopes."
+        "Your gcloud application-default login doesn't include the access Kyomi needs (the cloud-platform scope). Run `gcloud auth application-default login` again without custom scopes."
     );
 }
 
@@ -460,14 +460,21 @@ async fn evicting_a_key_forces_a_new_refresh() {
 
 #[test]
 fn cache_key_is_a_hash_and_debug_shows_no_content() {
-    let key = AdcCacheKey::for_file(b"{\"refresh_token\":\"very-secret\"}");
+    let key = AdcCacheKey::for_file(b"{\"refresh_token\":\"very-secret\"}", SCOPES_SPACE);
     let shown = format!("{key:?}");
     assert!(!shown.contains("very-secret"), "{shown}");
     assert_eq!(
         key,
-        AdcCacheKey::for_file(b"{\"refresh_token\":\"very-secret\"}")
+        AdcCacheKey::for_file(b"{\"refresh_token\":\"very-secret\"}", SCOPES_SPACE)
     );
-    assert_ne!(key, AdcCacheKey::for_file(b"{\"refresh_token\":\"other\"}"));
+    assert_ne!(
+        key,
+        AdcCacheKey::for_file(b"{\"refresh_token\":\"other\"}", SCOPES_SPACE)
+    );
+    assert_ne!(
+        key,
+        AdcCacheKey::for_file(b"{\"refresh_token\":\"very-secret\"}", CLOUD_PLATFORM_SCOPE)
+    );
 }
 
 // ---------------------------------------------------------------------------

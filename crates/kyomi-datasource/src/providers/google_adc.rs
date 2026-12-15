@@ -13,7 +13,7 @@
 //!
 //! | `type` in the file | Handling |
 //! |--------------------|----------|
-//! | `authorized_user` | refresh-token grant with the BigQuery read-only scopes |
+//! | `authorized_user` | refresh-token grant for `cloud-platform`, used as-is like the `bq` CLI (Google does not narrow a gcloud login to the BigQuery read-only scopes) |
 //! | `service_account` | signed JWT, posted to the fixed Google token endpoint |
 //! | `impersonated_service_account` | source token, then IAM Credentials `generateAccessToken` |
 //! | metadata server | `computeMetadata/v1/.../token` |
@@ -170,7 +170,7 @@ pub(crate) fn login_expired_error() -> Error {
 
 fn invalid_scope_error() -> Error {
     Error::Provider(format!(
-        "Your gcloud application-default login doesn't include the access Kyomi needs (BigQuery read and project list). Run `{LOGIN_COMMAND}` again without custom scopes."
+        "Your gcloud application-default login doesn't include the access Kyomi needs (the cloud-platform scope). Run `{LOGIN_COMMAND}` again without custom scopes."
     ))
 }
 
@@ -560,6 +560,12 @@ fn parse_credential_file(path: &Path, bytes: &[u8]) -> Result<CredentialFile, Er
     })?;
     let credential_type = obj.get("type").and_then(Value::as_str);
 
+    // The scopes requested for this credential type (part of the cache key).
+    let scopes = match credential_type {
+        Some("authorized_user") => CLOUD_PLATFORM_SCOPE.to_string(),
+        _ => BIGQUERY_SCOPES.join(" "),
+    };
+
     let (credential, quota_project, project) = match credential_type {
         Some("authorized_user") => {
             let quota = optional_string(&obj, "quota_project_id");
@@ -589,7 +595,7 @@ fn parse_credential_file(path: &Path, bytes: &[u8]) -> Result<CredentialFile, Er
         credential,
         quota_project,
         project,
-        cache_key: AdcCacheKey::for_file(bytes),
+        cache_key: AdcCacheKey::for_file(bytes, &scopes),
     })
 }
 
@@ -671,18 +677,19 @@ async fn locate_credentials() -> Result<Located, Error> {
 /// never credential content.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum AdcCacheKey {
-    /// SHA-256 (hex) of the credential file's bytes and the requested scopes.
+    /// SHA-256 (hex) of the credential file's bytes and the scopes requested
+    /// for that credential type.
     File(String),
     /// The metadata server host.
     Metadata(String),
 }
 
 impl AdcCacheKey {
-    fn for_file(bytes: &[u8]) -> Self {
+    fn for_file(bytes: &[u8], scopes: &str) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
         hasher.update([0u8]);
-        hasher.update(BIGQUERY_SCOPES.join(" ").as_bytes());
+        hasher.update(scopes.as_bytes());
         Self::File(hex::encode(hasher.finalize()))
     }
 }
@@ -816,13 +823,15 @@ async fn refresh_file(
     endpoints: &AdcEndpoints,
     file: CredentialFile,
 ) -> Result<Fresh, Error> {
-    let scopes = BIGQUERY_SCOPES.join(" ");
     let grant = match &file.credential {
+        // A gcloud login is used as-is. Google only lets a refresh narrow to
+        // scopes the login was granted, and a default login is granted
+        // `cloud-platform`, not the BigQuery read-only scopes by name.
         Credential::AuthorizedUser(user) => {
-            refresh_authorized_user(client, endpoints, user, &scopes).await?
+            refresh_authorized_user(client, endpoints, user, CLOUD_PLATFORM_SCOPE).await?
         }
         Credential::ServiceAccount(key) => {
-            service_account_grant(client, endpoints, key, &scopes).await?
+            service_account_grant(client, endpoints, key, &BIGQUERY_SCOPES.join(" ")).await?
         }
         Credential::Impersonated(imp) => impersonate(client, endpoints, imp).await?,
     };

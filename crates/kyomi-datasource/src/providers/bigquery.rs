@@ -58,8 +58,9 @@ const GCP_RESOURCE_MANAGER_URL: &str = "https://cloudresourcemanager.googleapis.
 /// Every token exchange posts here. A key file's own `token_uri` is never read.
 pub(crate) const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
-/// Read-only scopes requested for every token Kyomi gets itself (service
-/// account, `adc`). Rendered per endpoint: space-separated in the JWT claim
+/// Read-only scopes requested for service-account tokens (the `service_account`
+/// mode and ADC service-account files) and impersonated targets. A gcloud
+/// `authorized_user` login is used as-is and cannot be narrowed to these. Rendered per endpoint: space-separated in the JWT claim
 /// and the refresh form, a JSON array for IAM Credentials, comma-separated for
 /// the metadata server.
 pub(crate) const BIGQUERY_SCOPES: &[&str] = &[
