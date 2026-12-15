@@ -107,6 +107,8 @@ pub struct GoogleAccessToken {
     /// Project sent as `x-goog-user-project` (from the credential's
     /// `quota_project_id`), or `None` for no header.
     pub quota_project: Option<String>,
+    /// For a token from ADC: the cache entry it came from, so a 401 can evict it.
+    cache_key: Option<AdcCacheKey>,
 }
 
 impl std::fmt::Debug for GoogleAccessToken {
@@ -124,7 +126,18 @@ impl GoogleAccessToken {
         Self {
             token,
             quota_project: None,
+            cache_key: None,
         }
+    }
+
+    /// Call when Google answers 401 for this token. For a token from ADC this
+    /// drops it from the cache (a newer cached token is kept) and returns the
+    /// "login expired or revoked" error to show; for any other token there is
+    /// no cache entry and the result is `None`.
+    pub fn evict_rejected(&self) -> Option<Error> {
+        let key = self.cache_key.as_ref()?;
+        evict(key, &self.token);
+        Some(login_expired_error())
     }
 
     /// Set the bearer token and, when there is a quota project, the
@@ -146,8 +159,6 @@ pub(crate) struct ResolvedAdc {
     /// The credential's own project, the last step of billing-project
     /// resolution.
     pub(crate) credential_project: Option<String>,
-    /// Cache entry to evict when Google answers 401.
-    pub(crate) cache_key: AdcCacheKey,
 }
 
 // ---------------------------------------------------------------------------
@@ -770,7 +781,6 @@ where
         return Ok(ResolvedAdc {
             access: cached.access.clone(),
             credential_project: cached.credential_project.clone(),
-            cache_key: key,
         });
     }
 
@@ -778,6 +788,7 @@ where
     let access = GoogleAccessToken {
         token: fresh.token,
         quota_project: fresh.quota_project,
+        cache_key: Some(key),
     };
     // A lifetime too large to represent is never cached.
     *slot.cached.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now()
@@ -790,7 +801,6 @@ where
     Ok(ResolvedAdc {
         access,
         credential_project: fresh.credential_project,
-        cache_key: key,
     })
 }
 
@@ -813,7 +823,7 @@ pub(crate) async fn resolve(
             let host = env_nonempty("GCE_METADATA_HOST")
                 .unwrap_or_else(|| DEFAULT_METADATA_HOST.to_string());
             let key = AdcCacheKey::Metadata(host.clone());
-            cached_or_refresh(key, || fetch_metadata_token(client, host, checked)).await
+            cached_or_refresh(key, || fetch_metadata_token(host, checked)).await
         }
     }
 }
@@ -889,14 +899,16 @@ async fn impersonate(
     .map_err(|e| grant_error(GrantError::Network(e.to_string()), false))?;
 
     let status = response.status();
+    // Checked before the body is read: a 403 from a proxy or an error page
+    // has no JSON, and still means the same thing.
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Err(impersonation_denied_error(&imp.target));
+    }
     let reply: Value = response
         .json()
         .await
         .map_err(|e| grant_error(GrantError::Unreadable(e.to_string()), false))?;
 
-    if status == reqwest::StatusCode::FORBIDDEN {
-        return Err(impersonation_denied_error(&imp.target));
-    }
     if !status.is_success() {
         let message = reply
             .get("error")
@@ -939,38 +951,42 @@ async fn impersonate(
 // Metadata server
 // ---------------------------------------------------------------------------
 
-async fn fetch_metadata_token(
-    client: &reqwest::Client,
-    host: String,
-    checked: String,
-) -> Result<Fresh, Error> {
+/// Get a token from the metadata server within one [`ADC_METADATA_TIMEOUT`]
+/// budget covering DNS, connect, the token and the project lookup.
+async fn fetch_metadata_token(host: String, checked: String) -> Result<Fresh, Error> {
+    // The metadata server is link-local and must never go through a proxy
+    // (HTTP_PROXY / HTTPS_PROXY would make a GCE host look like it has none).
+    let client = crate::http_client_builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| Error::Internal(format!("Failed to build metadata client: {e}")))?;
+    let deadline = tokio::time::Instant::now() + ADC_METADATA_TIMEOUT;
+
+    // Any failure to reach a metadata server, or a timeout, means there is none.
     let token_url =
         format!("http://{host}/computeMetadata/v1/instance/service-accounts/default/token");
-    // One bound over DNS, connect and the response headers. Any failure to
-    // reach a metadata server, or a timeout, means there is none.
     let probe = client
         .get(&token_url)
         .query(&[("scopes", BIGQUERY_SCOPES.join(","))])
         .header("Metadata-Flavor", "Google")
         .send();
-    let response = match tokio::time::timeout(ADC_METADATA_TIMEOUT, probe).await {
+    let response = match tokio::time::timeout_at(deadline, probe).await {
         Ok(Ok(response)) if is_metadata_response(&response) => response,
         Ok(Ok(_)) | Ok(Err(_)) | Err(_) => return Err(no_credentials_error(&checked)),
     };
 
     // A metadata server answered, so what follows is its token, not a probe:
     // an error here is reported as such, never as "no credentials".
-    let (token, expires_in) =
-        tokio::time::timeout(ADC_METADATA_TIMEOUT, read_metadata_token(response))
-            .await
-            .map_err(|_| {
-                Error::Provider("The Google metadata server took too long to issue a token.".into())
-            })??;
+    let (token, expires_in) = tokio::time::timeout_at(deadline, read_metadata_token(response))
+        .await
+        .map_err(|_| {
+            Error::Provider("The Google metadata server took too long to issue a token.".into())
+        })??;
 
     // The project is optional (without it, billing needs billing_project), so
-    // a slow or failed lookup never costs the token already in hand.
+    // a lookup that runs out of the budget never costs the token in hand.
     let credential_project =
-        tokio::time::timeout(ADC_METADATA_TIMEOUT, fetch_metadata_project(client, &host))
+        tokio::time::timeout_at(deadline, fetch_metadata_project(&client, &host))
             .await
             .unwrap_or(None);
 

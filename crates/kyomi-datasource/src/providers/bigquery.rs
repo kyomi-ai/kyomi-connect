@@ -39,8 +39,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::google_adc::{
-    self, AdcCacheKey, AdcEndpoints, GoogleAccessToken, GrantError, JWT_BEARER_GRANT,
-    post_token_form,
+    self, AdcEndpoints, GoogleAccessToken, GrantError, JWT_BEARER_GRANT, post_token_form,
 };
 use crate::factory::UserContext;
 use crate::provider::{ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus};
@@ -128,7 +127,6 @@ impl std::fmt::Debug for BigQueryProvider {
 #[derive(Clone, Debug)]
 struct RequestAuth {
     access: GoogleAccessToken,
-    adc_cache_key: Option<AdcCacheKey>,
 }
 
 impl RequestAuth {
@@ -148,10 +146,8 @@ impl RequestAuth {
     /// - 401: Google rejected the token; its cache entry is evicted.
     /// - 403 `USER_PROJECT_DENIED`: the quota project is not usable.
     fn adc_error(&self, status: reqwest::StatusCode, body: &Value) -> Option<Error> {
-        let key = self.adc_cache_key.as_ref()?;
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            google_adc::evict(key, &self.access.token);
-            return Some(google_adc::login_expired_error());
+            return self.access.evict_rejected();
         }
         if status == reqwest::StatusCode::FORBIDDEN && is_user_project_denied(body) {
             let project = self.access.quota_project.as_deref()?;
@@ -222,11 +218,11 @@ impl BigQueryProvider {
 
         let client = crate::http_client()?;
 
-        let (access, sa_project_id, adc_cache_key) = match auth_mode {
+        let (access, sa_project_id) = match auth_mode {
             "kyomi_oauth" => {
                 let token = resolve_kyomi_oauth_token(user_context)?;
                 tracing::info!("BigQuery: Using Kyomi OAuth token");
-                (GoogleAccessToken::without_quota_project(token), None, None)
+                (GoogleAccessToken::without_quota_project(token), None)
             }
             "enterprise_oauth" => {
                 let token = credentials
@@ -241,7 +237,7 @@ impl BigQueryProvider {
                     })?
                     .to_string();
                 tracing::info!("BigQuery: Using enterprise OAuth token");
-                (GoogleAccessToken::without_quota_project(token), None, None)
+                (GoogleAccessToken::without_quota_project(token), None)
             }
             "service_account" => {
                 let (token, project_id) =
@@ -250,17 +246,12 @@ impl BigQueryProvider {
                 (
                     GoogleAccessToken::without_quota_project(token),
                     Some(project_id),
-                    None,
                 )
             }
             "adc" => {
                 let resolved = google_adc::resolve(&client, endpoints).await?;
                 tracing::info!("BigQuery: Using Application Default Credentials");
-                (
-                    resolved.access,
-                    resolved.credential_project,
-                    Some(resolved.cache_key),
-                )
+                (resolved.access, resolved.credential_project)
             }
             other => {
                 return Err(Error::Provider(format!(
@@ -286,10 +277,7 @@ impl BigQueryProvider {
 
         Ok(Self {
             client,
-            auth: RequestAuth {
-                access,
-                adc_cache_key,
-            },
+            auth: RequestAuth { access },
             api_base: BIGQUERY_API_BASE.to_string(),
             resource_manager_base: GCP_RESOURCE_MANAGER_URL.to_string(),
             billing_project,

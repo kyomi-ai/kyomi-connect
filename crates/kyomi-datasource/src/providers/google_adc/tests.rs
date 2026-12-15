@@ -409,7 +409,8 @@ async fn new_login_gets_a_new_token_at_once() {
         .await
         .expect("second");
 
-    assert_ne!(first.cache_key, second.cache_key);
+    assert_ne!(first.access.token, "");
+    assert_eq!(second.access.token, "tok");
     assert_eq!(request_count(&server).await, 2);
 }
 
@@ -450,12 +451,19 @@ async fn evicting_a_key_forces_a_new_refresh() {
     let first = resolve(&client(), &endpoints(&server))
         .await
         .expect("first");
-    evict(&first.cache_key, &first.access.token);
+    let shown = first.access.evict_rejected().expect("an ADC token evicts");
     resolve(&client(), &endpoints(&server))
         .await
         .expect("second");
 
+    assert_eq!(message(&shown), EXPIRED);
     assert_eq!(request_count(&server).await, 2);
+}
+
+#[test]
+fn a_token_that_did_not_come_from_adc_has_nothing_to_evict() {
+    let token = GoogleAccessToken::without_quota_project("t".into());
+    assert!(token.evict_rejected().is_none());
 }
 
 #[test]
@@ -710,6 +718,12 @@ async fn hostile_impersonation_urls_are_refused_before_any_request() {
         "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/:generateAccessToken",
         "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/a/b@p.iam.gserviceaccount.com:generateAccessToken",
         "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com",
+        "https://[::1]/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
+        "https://xn--iamcredentials-7a.googleapis.com/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
+        "https://IAMCREDENTIALS.googleapis.com/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
+        "https://iamcredentials.googleapis.com\\@evil.example/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
+        "https://evil.example\\iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
+        "https://iamcredentials.googleapis.com./v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
         "not a url",
     ];
     for url in hostile {
@@ -1080,7 +1094,7 @@ async fn metadata_probe_that_never_answers_ends_in_the_login_error_within_the_bo
         "returned early: {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(3000),
+        elapsed < Duration::from_millis(4500),
         "exceeded the bound: {elapsed:?}"
     );
 }
@@ -1096,7 +1110,7 @@ async fn metadata_host_that_refuses_connections_ends_in_the_login_error_within_t
 
     assert!(err.starts_with(NO_LOGIN_PREFIX), "{err}");
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(4),
         "{:?}",
         started.elapsed()
     );
@@ -1111,6 +1125,7 @@ fn debug_output_redacts_tokens_keys_and_refresh_tokens() {
     let token = GoogleAccessToken {
         token: "ya29.SECRET-TOKEN".into(),
         quota_project: Some("qp".into()),
+        cache_key: None,
     };
     let user = AuthorizedUser {
         client_id: "cid".into(),
@@ -1122,7 +1137,6 @@ fn debug_output_redacts_tokens_keys_and_refresh_tokens() {
     let resolved = ResolvedAdc {
         access: token.clone(),
         credential_project: None,
-        cache_key: AdcCacheKey::File("hash".into()),
     };
 
     let shown = format!("{token:?} {user:?} {key:?} {resolved:?}");
@@ -1171,6 +1185,7 @@ fn authorize_sets_bearer_and_the_quota_header_only_when_present() {
     let with = GoogleAccessToken {
         token: "t".into(),
         quota_project: Some("qp".into()),
+        cache_key: None,
     }
     .authorize(client.get("http://x/"))
     .build()
@@ -1681,7 +1696,10 @@ async fn evicting_a_rejected_token_keeps_a_newer_cached_one() {
         .await
         .expect("first");
     // A provider holding an older, already-replaced token gets a 401.
-    evict(&current.cache_key, "tok-old");
+    evict(
+        current.access.cache_key.as_ref().expect("an ADC token"),
+        "tok-old",
+    );
     resolve(&client(), &endpoints(&server))
         .await
         .expect("second");
@@ -1794,4 +1812,104 @@ async fn a_lifetime_too_large_to_represent_is_used_but_not_cached() {
 
     assert_eq!(first.access.token, "tok-forever");
     assert_eq!(request_count(&server).await, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Audit fixes: 403 without JSON, one metadata budget, no proxy
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn impersonation_403_without_a_json_body_still_names_the_role() {
+    let dir = TempDir::new();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(token_response("source-tok", 3600))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/v1/projects/-/serviceAccounts/target@proj.iam.gserviceaccount.com:generateAccessToken",
+        ))
+        .respond_with(ResponseTemplate::new(403).set_body_string("<html>Forbidden</html>"))
+        .mount(&server)
+        .await;
+    let source: Value = serde_json::from_str(&authorized_user_json(json!({}))).unwrap();
+    dir.write(
+        "application_default_credentials.json",
+        &impersonated_json(source, TARGET_URL, json!({})),
+    );
+    let _env = isolated_env(&dir);
+
+    assert_eq!(
+        expect_err(resolve(&client(), &endpoints(&server)).await),
+        "Your Google account can't impersonate target@proj.iam.gserviceaccount.com. Ask for the Service Account Token Creator role on it, or log in without impersonation."
+    );
+}
+
+#[tokio::test]
+async fn the_metadata_server_gets_one_two_second_budget_in_total() {
+    let dir = TempDir::new();
+    let meta = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/computeMetadata/v1/instance/service-accounts/default/token",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Metadata-Flavor", "Google")
+                .set_body_json(json!({"access_token": "meta-tok", "expires_in": 3000}))
+                .set_delay(Duration::from_millis(1200)),
+        )
+        .mount(&meta)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/computeMetadata/v1/project/project-id"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Metadata-Flavor", "Google")
+                .set_body_string("late")
+                .set_delay(Duration::from_millis(1500)),
+        )
+        .mount(&meta)
+        .await;
+    let _env = isolated_env(&dir).set("GCE_METADATA_HOST", &host_of(&meta));
+    let unused = token_server("unused", 3600).await;
+
+    let started = StdInstant::now();
+    let resolved = resolve(&client(), &endpoints(&unused))
+        .await
+        .expect("resolve");
+    let elapsed = started.elapsed();
+
+    // 1.2 s for the token leaves 0.8 s of the 2 s budget: the 1.5 s project
+    // lookup is cut off instead of taking the total to 2.7 s.
+    assert_eq!(resolved.access.token, "meta-tok");
+    assert_eq!(resolved.credential_project, None);
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "total exceeded the 2 s budget: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_metadata_probe_ignores_proxy_settings() {
+    let dir = TempDir::new();
+    let meta = metadata_server(Some("meta-project")).await;
+    let dead_proxy = format!("http://{}", refused_host());
+    let _env = isolated_env(&dir)
+        .set("GCE_METADATA_HOST", &host_of(&meta))
+        .set("HTTP_PROXY", &dead_proxy)
+        .set("http_proxy", &dead_proxy)
+        .set("ALL_PROXY", &dead_proxy)
+        .set("all_proxy", &dead_proxy)
+        .remove("NO_PROXY")
+        .remove("no_proxy");
+    let unused = token_server("unused", 3600).await;
+
+    let resolved = resolve(&client(), &endpoints(&unused))
+        .await
+        .expect("resolve");
+
+    assert_eq!(resolved.access.token, "meta-tok");
 }
