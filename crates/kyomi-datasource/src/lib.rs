@@ -28,6 +28,8 @@ mod sqlx;
 #[cfg(feature = "ssh")]
 pub mod ssh_tunnel;
 pub mod stream;
+#[cfg(all(test, feature = "bigquery"))]
+mod test_env;
 pub mod type_mapping;
 
 // ---------------------------------------------------------------------------
