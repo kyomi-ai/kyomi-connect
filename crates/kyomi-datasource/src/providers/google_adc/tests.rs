@@ -1932,6 +1932,13 @@ async fn the_metadata_probe_ignores_proxy_settings() {
         .await
         .expect("run child test");
 
+    // `--exact` with a name that matches nothing also exits 0: the child must
+    // really have run the test.
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "the child did not run the test:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     assert!(
         output.status.success(),
         "child failed:\n{}\n{}",
