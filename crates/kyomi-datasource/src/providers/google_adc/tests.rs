@@ -94,7 +94,10 @@ fn refused_host() -> String {
 /// ADC variables pointing nowhere: no explicit file, an empty gcloud config
 /// directory, and a metadata host that refuses connections.
 fn isolated_env(dir: &TempDir) -> EnvVarGuard {
-    EnvVarGuard::acquire()
+    let guard = EnvVarGuard::acquire();
+    // Mock servers on a reused port must not see another test's metadata token.
+    forget_metadata_tokens();
+    guard
         .remove("GOOGLE_APPLICATION_CREDENTIALS")
         .set("CLOUDSDK_CONFIG", dir.str())
         .set("GCE_METADATA_HOST", &refused_host())
@@ -1892,24 +1895,47 @@ async fn the_metadata_server_gets_one_two_second_budget_in_total() {
     );
 }
 
+/// reqwest reads the proxy environment once per process and caches it, so a
+/// test that sets `HTTP_PROXY` would poison every client built afterwards.
+/// The check therefore runs in a child process of this same test binary.
 #[tokio::test]
 async fn the_metadata_probe_ignores_proxy_settings() {
+    if std::env::var_os("KYOMI_PROXY_TEST_CHILD").is_some() {
+        // Child: proxy variables point at a dead address; ADC must still
+        // reach the metadata server directly.
+        let unused = AdcEndpoints::google();
+        let resolved = resolve(&client(), &unused).await.expect("resolve");
+        assert_eq!(resolved.access.token, "meta-tok");
+        return;
+    }
+
     let dir = TempDir::new();
     let meta = metadata_server(Some("meta-project")).await;
     let dead_proxy = format!("http://{}", refused_host());
-    let _env = isolated_env(&dir)
-        .set("GCE_METADATA_HOST", &host_of(&meta))
-        .set("HTTP_PROXY", &dead_proxy)
-        .set("http_proxy", &dead_proxy)
-        .set("ALL_PROXY", &dead_proxy)
-        .set("all_proxy", &dead_proxy)
-        .remove("NO_PROXY")
-        .remove("no_proxy");
-    let unused = token_server("unused", 3600).await;
-
-    let resolved = resolve(&client(), &endpoints(&unused))
+    let output = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "providers::google_adc::tests::the_metadata_probe_ignores_proxy_settings",
+            "--test-threads=1",
+        ])
+        .env("KYOMI_PROXY_TEST_CHILD", "1")
+        .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env("CLOUDSDK_CONFIG", dir.str())
+        .env("GCE_METADATA_HOST", host_of(&meta))
+        .env("HTTP_PROXY", &dead_proxy)
+        .env("http_proxy", &dead_proxy)
+        .env("ALL_PROXY", &dead_proxy)
+        .env("all_proxy", &dead_proxy)
+        .output()
         .await
-        .expect("resolve");
+        .expect("run child test");
 
-    assert_eq!(resolved.access.token, "meta-tok");
+    assert!(
+        output.status.success(),
+        "child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

@@ -750,6 +750,16 @@ pub(crate) fn evict(key: &AdcCacheKey, rejected: &str) {
     }
 }
 
+/// Forget every cached metadata-server token (tests reuse ports between mock
+/// servers, and the metadata cache key is the host).
+#[cfg(test)]
+pub(crate) fn forget_metadata_tokens() {
+    ADC_TOKENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|key, _| !matches!(key, AdcCacheKey::Metadata(_)));
+}
+
 /// A token just obtained from Google.
 struct Fresh {
     token: String,
