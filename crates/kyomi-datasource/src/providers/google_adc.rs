@@ -468,6 +468,14 @@ fn impersonation_target(url: &str, path: &Path) -> Result<String, Error> {
             path.display()
         ))
     };
+    // The parsed port is `None` for the default port, so the raw authority is
+    // checked too: it must be exactly the host, with no userinfo or port.
+    let authority = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next());
+    if authority != Some(IAM_CREDENTIALS_HOST) {
+        return Err(refused());
+    }
     let parsed = reqwest::Url::parse(url).map_err(|_| refused())?;
     if parsed.scheme() != "https"
         || parsed.host_str() != Some(IAM_CREDENTIALS_HOST)
@@ -700,12 +708,22 @@ type TokenSlot = Arc<tokio::sync::Mutex<Option<CachedToken>>>;
 static ADC_TOKENS: LazyLock<Mutex<HashMap<AdcCacheKey, TokenSlot>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Drop a credential's cached token (Google answered 401 for it).
-pub(crate) fn evict(key: &AdcCacheKey) {
-    ADC_TOKENS
+/// Drop a credential's cached token because Google answered 401 for
+/// `rejected`. Only that token is dropped: a newer one already cached for the
+/// credential is kept, and a slot that is being refreshed right now is left
+/// alone (the refresh replaces the token).
+pub(crate) fn evict(key: &AdcCacheKey, rejected: &str) {
+    let slot = ADC_TOKENS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(key);
+        .get(key)
+        .cloned();
+    if let Some(slot) = slot
+        && let Ok(mut guard) = slot.try_lock()
+        && guard.as_ref().is_some_and(|c| c.access.token == rejected)
+    {
+        *guard = None;
+    }
 }
 
 /// A token just obtained from Google.
@@ -742,11 +760,14 @@ where
         token: fresh.token,
         quota_project: fresh.quota_project,
     };
-    *guard = Some(CachedToken {
-        access: access.clone(),
-        credential_project: fresh.credential_project.clone(),
-        expires_at: Instant::now() + fresh.expires_in,
-    });
+    // A lifetime too large to represent is never cached.
+    *guard = Instant::now()
+        .checked_add(fresh.expires_in)
+        .map(|expires_at| CachedToken {
+            access: access.clone(),
+            credential_project: fresh.credential_project.clone(),
+            expires_at,
+        });
     Ok(ResolvedAdc {
         access,
         credential_project: fresh.credential_project,
@@ -902,32 +923,45 @@ async fn fetch_metadata_token(
     host: String,
     checked: String,
 ) -> Result<Fresh, Error> {
-    // One bound over DNS, connect and both responses. Any failure to reach a
-    // metadata server, or a timeout, means there is none.
-    match tokio::time::timeout(ADC_METADATA_TIMEOUT, probe_metadata(client, &host)).await {
-        Ok(Ok(Some(fresh))) => Ok(fresh),
-        Ok(Ok(None)) | Err(_) => Err(no_credentials_error(&checked)),
-        Ok(Err(e)) => Err(e),
-    }
-}
-
-/// `Ok(None)`: no metadata server answered.
-async fn probe_metadata(client: &reqwest::Client, host: &str) -> Result<Option<Fresh>, Error> {
     let token_url =
         format!("http://{host}/computeMetadata/v1/instance/service-accounts/default/token");
-    let response = match client
+    // One bound over DNS, connect and the response headers. Any failure to
+    // reach a metadata server, or a timeout, means there is none.
+    let probe = client
         .get(&token_url)
         .query(&[("scopes", BIGQUERY_SCOPES.join(","))])
         .header("Metadata-Flavor", "Google")
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
+        .send();
+    let response = match tokio::time::timeout(ADC_METADATA_TIMEOUT, probe).await {
+        Ok(Ok(response)) if is_metadata_response(&response) => response,
+        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => return Err(no_credentials_error(&checked)),
     };
-    if !is_metadata_response(&response) {
-        return Ok(None);
-    }
+
+    // A metadata server answered, so what follows is its token, not a probe:
+    // an error here is reported as such, never as "no credentials".
+    let (token, expires_in) =
+        tokio::time::timeout(ADC_METADATA_TIMEOUT, read_metadata_token(response))
+            .await
+            .map_err(|_| {
+                Error::Provider("The Google metadata server took too long to issue a token.".into())
+            })??;
+
+    // The project is optional (without it, billing needs billing_project), so
+    // a slow or failed lookup never costs the token already in hand.
+    let credential_project =
+        tokio::time::timeout(ADC_METADATA_TIMEOUT, fetch_metadata_project(client, &host))
+            .await
+            .unwrap_or(None);
+
+    Ok(Fresh {
+        token,
+        expires_in,
+        quota_project: None,
+        credential_project,
+    })
+}
+
+async fn read_metadata_token(response: reqwest::Response) -> Result<(String, Duration), Error> {
     if !response.status().is_success() {
         return Err(Error::Provider(format!(
             "The Google metadata server refused to issue a token (HTTP {}).",
@@ -953,29 +987,24 @@ async fn probe_metadata(client: &reqwest::Client, host: &str) -> Result<Option<F
             Error::Provider("The Google metadata server's response had no expires_in.".into())
         })?;
 
-    // The project is optional: without it, billing needs billing_project.
-    let project_url = format!("http://{host}/computeMetadata/v1/project/project-id");
-    let credential_project = match client
-        .get(&project_url)
+    Ok((token, Duration::from_secs(expires_in)))
+}
+
+async fn fetch_metadata_project(client: &reqwest::Client, host: &str) -> Option<String> {
+    let url = format!("http://{host}/computeMetadata/v1/project/project-id");
+    let response = client
+        .get(&url)
         .header("Metadata-Flavor", "Google")
         .send()
         .await
-    {
-        Ok(r) if r.status().is_success() && is_metadata_response(&r) => r
-            .text()
-            .await
-            .ok()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty()),
-        _ => None,
-    };
-
-    Ok(Some(Fresh {
-        token,
-        expires_in: Duration::from_secs(expires_in),
-        quota_project: None,
-        credential_project,
-    }))
+        .ok()
+        .filter(|r| r.status().is_success() && is_metadata_response(r))?;
+    response
+        .text()
+        .await
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
 }
 
 fn is_metadata_response(response: &reqwest::Response) -> bool {

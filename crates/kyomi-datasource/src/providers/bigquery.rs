@@ -135,6 +135,12 @@ impl RequestAuth {
         self.access.authorize(req)
     }
 
+    /// The error for a response whose body was not JSON: an `adc` 401 is still
+    /// the expired-login error (and evicts), anything else is `fallback`.
+    fn parse_failure(&self, status: reqwest::StatusCode, fallback: Error) -> Error {
+        self.adc_error(status, &Value::Null).unwrap_or(fallback)
+    }
+
     /// For an `adc` provider, the specific error for a response that says the
     /// credential or its quota project is the problem; `None` otherwise.
     ///
@@ -143,7 +149,7 @@ impl RequestAuth {
     fn adc_error(&self, status: reqwest::StatusCode, body: &Value) -> Option<Error> {
         let key = self.adc_cache_key.as_ref()?;
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            google_adc::evict(key);
+            google_adc::evict(key, &self.access.token);
             return Some(google_adc::login_expired_error());
         }
         if status == reqwest::StatusCode::FORBIDDEN && is_user_project_denied(body) {
@@ -330,7 +336,10 @@ impl BigQueryProvider {
 
             let status_code = response.status();
             let body: Value = response.json().await.map_err(|e| {
-                Error::Internal(format!("Failed to parse Resource Manager response: {e}"))
+                self.auth.parse_failure(
+                    status_code,
+                    Error::Internal(format!("Failed to parse Resource Manager response: {e}")),
+                )
             })?;
 
             if let Some(e) = self.auth.adc_error(status_code, &body) {
@@ -433,10 +442,12 @@ impl BigQueryProvider {
         .map_err(|e| Error::Internal(format!("BigQuery HTTP request failed: {e}")))?;
 
         let status_code = response.status();
-        let response_body: Value = response
-            .json()
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to parse BigQuery response: {e}")))?;
+        let response_body: Value = response.json().await.map_err(|e| {
+            self.auth.parse_failure(
+                status_code,
+                Error::Internal(format!("Failed to parse BigQuery response: {e}")),
+            )
+        })?;
 
         if let Some(e) = self.auth.adc_error(status_code, &response_body) {
             return Err(e);
@@ -550,7 +561,10 @@ impl BigQueryProvider {
 
             let status_code = response.status();
             let body: Value = response.json().await.map_err(|e| {
-                Error::Internal(format!("Failed to parse BigQuery poll response: {e}"))
+                self.auth.parse_failure(
+                    status_code,
+                    Error::Internal(format!("Failed to parse BigQuery poll response: {e}")),
+                )
             })?;
 
             if let Some(e) = self.auth.adc_error(status_code, &body) {
@@ -606,7 +620,10 @@ impl BigQueryProvider {
 
         let status_code = response.status();
         let mut results_body: Value = response.json().await.map_err(|e| {
-            Error::Internal(format!("Failed to parse BigQuery results response: {e}"))
+            self.auth.parse_failure(
+                status_code,
+                Error::Internal(format!("Failed to parse BigQuery results response: {e}")),
+            )
         })?;
 
         if let Some(e) = self.auth.adc_error(status_code, &results_body) {
@@ -659,9 +676,12 @@ impl DatasourceProvider for BigQueryProvider {
 
         let status_code = response.status();
         let response_body: Value = response.json().await.map_err(|e| {
-            Error::Internal(format!(
-                "Failed to parse BigQuery test connection response: {e}"
-            ))
+            self.auth.parse_failure(
+                status_code,
+                Error::Internal(format!(
+                    "Failed to parse BigQuery test connection response: {e}"
+                )),
+            )
         })?;
 
         if let Some(e) = self.auth.adc_error(status_code, &response_body) {
@@ -938,9 +958,12 @@ impl DatasourceProvider for BigQueryProvider {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = tx
-                            .send(Err(Error::Internal(format!(
-                                "Failed to parse BigQuery submit response: {e}"
-                            ))))
+                            .send(Err(auth.parse_failure(
+                                status_code,
+                                Error::Internal(format!(
+                                    "Failed to parse BigQuery submit response: {e}"
+                                )),
+                            )))
                             .await;
                         return;
                     }
@@ -1037,9 +1060,12 @@ impl DatasourceProvider for BigQueryProvider {
                             Ok(v) => v,
                             Err(e) => {
                                 let _ = tx
-                                    .send(Err(Error::Internal(format!(
-                                        "Failed to parse BigQuery poll response: {e}"
-                                    ))))
+                                    .send(Err(auth.parse_failure(
+                                        poll_status,
+                                        Error::Internal(format!(
+                                            "Failed to parse BigQuery poll response: {e}"
+                                        )),
+                                    )))
                                     .await;
                                 return;
                             }
@@ -1121,9 +1147,12 @@ impl DatasourceProvider for BigQueryProvider {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = tx
-                            .send(Err(Error::Internal(format!(
-                                "Failed to parse BigQuery results page: {e}"
-                            ))))
+                            .send(Err(auth.parse_failure(
+                                status_code,
+                                Error::Internal(format!(
+                                    "Failed to parse BigQuery results page: {e}"
+                                )),
+                            )))
                             .await;
                         return;
                     }
@@ -1546,15 +1575,15 @@ pub async fn exchange_service_account_jwt(
     client: &reqwest::Client,
     connection_config: &Value,
 ) -> Result<(String, String), Error> {
-    exchange_service_account_jwt_at(client, connection_config, GOOGLE_TOKEN_URL).await
+    exchange_service_account_jwt_with(client, connection_config, &AdcEndpoints::google()).await
 }
 
-/// [`exchange_service_account_jwt`] against a given token endpoint. Production
-/// always passes [`GOOGLE_TOKEN_URL`]; tests pass a mock server.
-pub(crate) async fn exchange_service_account_jwt_at(
+/// [`exchange_service_account_jwt`] with the token endpoint given. Production
+/// always passes Google's; only tests build [`AdcEndpoints`] for a mock server.
+pub(crate) async fn exchange_service_account_jwt_with(
     client: &reqwest::Client,
     connection_config: &Value,
-    token_url: &str,
+    endpoints: &AdcEndpoints,
 ) -> Result<(String, String), Error> {
     let sa_json_str = connection_config
         .get("service_account_json")
@@ -1576,7 +1605,7 @@ pub(crate) async fn exchange_service_account_jwt_at(
 
     let grant = post_token_form(
         client,
-        token_url,
+        endpoints.token_url(),
         &[("grant_type", JWT_BEARER_GRANT), ("assertion", &jwt)],
     )
     .await

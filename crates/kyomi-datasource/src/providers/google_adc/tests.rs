@@ -15,7 +15,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
 use crate::provider::DatasourceProvider;
-use crate::providers::bigquery::{BigQueryProvider, exchange_service_account_jwt_at};
+use crate::providers::bigquery::{BigQueryProvider, exchange_service_account_jwt_with};
 use crate::test_env::EnvVarGuard;
 
 const SCOPES_SPACE: &str = "https://www.googleapis.com/auth/bigquery.readonly https://www.googleapis.com/auth/cloudplatformprojects.readonly";
@@ -440,7 +440,7 @@ async fn evicting_a_key_forces_a_new_refresh() {
     let first = resolve(&client(), &endpoints(&server))
         .await
         .expect("first");
-    evict(&first.cache_key);
+    evict(&first.cache_key, &first.access.token);
     resolve(&client(), &endpoints(&server))
         .await
         .expect("second");
@@ -518,7 +518,7 @@ async fn service_account_mode_ignores_a_foreign_token_uri_and_sends_todays_reque
     });
 
     let (token, project) =
-        exchange_service_account_jwt_at(&client(), &config, &format!("{}/token", server.uri()))
+        exchange_service_account_jwt_with(&client(), &config, &endpoints(&server))
             .await
             .expect("exchange");
 
@@ -684,6 +684,7 @@ async fn hostile_impersonation_urls_are_refused_before_any_request() {
         "http://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
         "https://iamcredentials.googleapis.com.evil.example/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
         "https://user:pw@iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
+        "https://iamcredentials.googleapis.com:443/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
         "https://iamcredentials.googleapis.com:8443/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken",
         "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken?x=1",
         "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/t@p.iam.gserviceaccount.com:generateAccessToken#frag",
@@ -1644,4 +1645,128 @@ async fn resolve_google_access_for_adc_carries_the_quota_project() {
 
     assert_eq!(access.token, "public-tok");
     assert_eq!(access.quota_project.as_deref(), Some("qp-public"));
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes: eviction, non-JSON 401, metadata bound, huge lifetimes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn evicting_a_rejected_token_keeps_a_newer_cached_one() {
+    let dir = TempDir::new();
+    let server = token_server("tok-new", 3600).await;
+    dir.write(
+        "application_default_credentials.json",
+        &authorized_user_json(json!({})),
+    );
+    let _env = isolated_env(&dir);
+
+    let current = resolve(&client(), &endpoints(&server))
+        .await
+        .expect("first");
+    // A provider holding an older, already-replaced token gets a 401.
+    evict(&current.cache_key, "tok-old");
+    resolve(&client(), &endpoints(&server))
+        .await
+        .expect("second");
+
+    assert_eq!(
+        request_count(&server).await,
+        1,
+        "the newer token must survive"
+    );
+}
+
+#[tokio::test]
+async fn a_401_with_a_body_that_is_not_json_still_gives_the_expired_login_message() {
+    let dir = TempDir::new();
+    let server = token_server("adc-tok", 3600).await;
+    Mock::given(method("POST"))
+        .and(path_regex_queries())
+        .respond_with(ResponseTemplate::new(401).set_body_string("<html>Unauthorized</html>"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rm/v1/projects"))
+        .respond_with(ResponseTemplate::new(401).set_body_string(""))
+        .mount(&server)
+        .await;
+    dir.write(
+        "application_default_credentials.json",
+        &authorized_user_json(json!({})),
+    );
+    let _env = isolated_env(&dir);
+    let provider = adc_provider(
+        &server,
+        adc_config(json!({"billing_project": "bill"})),
+        json!({}),
+    )
+    .await
+    .expect("provider");
+
+    assert_eq!(
+        message(&provider.test_connection().await.expect_err("401")),
+        EXPIRED
+    );
+    assert_eq!(
+        message(&provider.list_projects().await.expect_err("401")),
+        EXPIRED
+    );
+}
+
+#[tokio::test]
+async fn a_slow_project_lookup_does_not_lose_the_metadata_token() {
+    let dir = TempDir::new();
+    let meta = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/computeMetadata/v1/instance/service-accounts/default/token",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Metadata-Flavor", "Google")
+                .set_body_json(json!({"access_token": "meta-tok", "expires_in": 3000})),
+        )
+        .mount(&meta)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/computeMetadata/v1/project/project-id"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Metadata-Flavor", "Google")
+                .set_body_string("late-project")
+                .set_delay(Duration::from_millis(2600)),
+        )
+        .mount(&meta)
+        .await;
+    let _env = isolated_env(&dir).set("GCE_METADATA_HOST", &host_of(&meta));
+    let unused = token_server("unused", 3600).await;
+
+    let resolved = resolve(&client(), &endpoints(&unused))
+        .await
+        .expect("resolve");
+
+    assert_eq!(resolved.access.token, "meta-tok");
+    assert_eq!(resolved.credential_project, None);
+}
+
+#[tokio::test]
+async fn a_lifetime_too_large_to_represent_is_used_but_not_cached() {
+    let dir = TempDir::new();
+    let server = token_server("tok-forever", u64::MAX).await;
+    dir.write(
+        "application_default_credentials.json",
+        &authorized_user_json(json!({})),
+    );
+    let _env = isolated_env(&dir);
+
+    let first = resolve(&client(), &endpoints(&server))
+        .await
+        .expect("first");
+    resolve(&client(), &endpoints(&server))
+        .await
+        .expect("second");
+
+    assert_eq!(first.access.token, "tok-forever");
+    assert_eq!(request_count(&server).await, 2);
 }
