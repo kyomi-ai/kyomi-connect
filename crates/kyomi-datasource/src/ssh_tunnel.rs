@@ -139,12 +139,17 @@ impl SshTunnel {
         // Authenticate with the private key
         let username = cfg.username.clone();
         // RSA keys need a SHA-2 signature hash: modern OpenSSH rejects `ssh-rsa` (SHA-1).
-        // Ask the server which one it supports; other key types ignore the hash.
-        let hash_alg = handle
-            .best_supported_rsa_hash()
-            .await
-            .map_err(|e| Error::Internal(format!("SSH authentication failed: {e}")))?
-            .flatten();
+        // Ask the server which one it supports. Other key types take no hash, so
+        // they skip the lookup (it can wait up to 1s for the server's extension info).
+        let hash_alg = if private_key.algorithm().is_rsa() {
+            handle
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|e| Error::Internal(format!("SSH authentication failed: {e}")))?
+                .flatten()
+        } else {
+            None
+        };
         let key_with_alg = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(private_key), hash_alg);
         let auth_result = handle
             .authenticate_publickey(&username, key_with_alg)
