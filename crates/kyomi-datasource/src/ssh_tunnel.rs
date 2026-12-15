@@ -138,7 +138,14 @@ impl SshTunnel {
 
         // Authenticate with the private key
         let username = cfg.username.clone();
-        let key_with_alg = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(private_key), None);
+        // RSA keys need a SHA-2 signature hash: modern OpenSSH rejects `ssh-rsa` (SHA-1).
+        // Ask the server which one it supports; other key types ignore the hash.
+        let hash_alg = handle
+            .best_supported_rsa_hash()
+            .await
+            .map_err(|e| Error::Internal(format!("SSH authentication failed: {e}")))?
+            .flatten();
+        let key_with_alg = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(private_key), hash_alg);
         let auth_result = handle
             .authenticate_publickey(&username, key_with_alg)
             .await
@@ -558,8 +565,11 @@ impl russh::client::Handler for TunnelClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::PublicKey,
+        server_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // russh 0.65 may hand us a host certificate. The pinned fingerprint is
+        // of the host's public key, so compare the key inside the certificate.
+        let server_public_key = server_key.public_key();
         let Some(expected) = &self.expected_fingerprint else {
             tracing::warn!(
                 key_type = %format!("{:?}", server_public_key.algorithm()),
@@ -1466,9 +1476,13 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         async fn auth_publickey(
             &mut self,
             _: &str,
-            key: &russh::keys::PublicKey,
+            key: russh::server::VerifiedPublicKey<'_>,
         ) -> Result<russh::server::Auth, Self::Error> {
-            if key.key_data() == self.public_key.key_data() {
+            // Like current OpenSSH servers, refuse RSA signed with SHA-1 (`ssh-rsa`).
+            if matches!(key.algorithm, russh::keys::Algorithm::Rsa { hash: None }) {
+                return Ok(russh::server::Auth::reject());
+            }
+            if key.public_key.key_data() == self.public_key.key_data() {
                 Ok(russh::server::Auth::Accept)
             } else {
                 Ok(russh::server::Auth::reject())
@@ -1481,8 +1495,9 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             port: u32,
             _: &str,
             _: u32,
+            reply: russh::server::ChannelOpenHandle,
             _: &mut russh::server::Session,
-        ) -> Result<bool, Self::Error> {
+        ) -> Result<(), Self::Error> {
             assert_eq!(host, "db.example.test");
             assert_eq!(port, 5432);
             let mut tcp = tokio::net::TcpStream::connect(self.target).await?;
@@ -1490,13 +1505,22 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
                 let mut channel = channel.into_stream();
                 let _ = tokio::io::copy_bidirectional(&mut channel, &mut tcp).await;
             });
-            Ok(true)
+            reply.accept().await;
+            Ok(())
         }
     }
 
     async fn real_ssh_tunnel(target: SocketAddr) -> (SshTunnel, tokio::task::JoinHandle<()>) {
+        real_ssh_tunnel_with_key(target, ENCRYPTED_ED25519_KEY, Some("hunter42")).await
+    }
+
+    async fn real_ssh_tunnel_with_key(
+        target: SocketAddr,
+        private_key: &str,
+        passphrase: Option<&str>,
+    ) -> (SshTunnel, tokio::task::JoinHandle<()>) {
         use russh::server::Server;
-        let key = SshTunnel::parse_private_key(ENCRYPTED_ED25519_KEY, Some("hunter42")).unwrap();
+        let key = SshTunnel::parse_private_key(private_key, passphrase).unwrap();
         let fingerprint = key
             .public_key()
             .fingerprint(russh::keys::HashAlg::Sha256)
@@ -1517,14 +1541,30 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             host: "127.0.0.1".into(),
             port,
             username: "test".into(),
-            private_key: ENCRYPTED_ED25519_KEY.into(),
-            passphrase: Some("hunter42".into()),
+            private_key: private_key.into(),
+            passphrase: passphrase.map(Into::into),
             host_fingerprint: Some(fingerprint),
         };
         let tunnel = SshTunnel::connect(&config, "db.example.test", 5432)
             .await
             .unwrap();
         (tunnel, server)
+    }
+
+    #[tokio::test]
+    async fn rsa_key_authenticates_with_a_sha2_signature() {
+        // A throwaway RSA key. Servers that refuse SHA-1 `ssh-rsa` signatures
+        // (current OpenSSH) only accept it when the client signs with SHA-2.
+        const RSA_KEY: &str = include_str!("../tests/fixtures/ssh/rsa_test_key.pem");
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut tunnel, server) =
+                real_ssh_tunnel_with_key(listener.local_addr().unwrap(), RSA_KEY, None).await;
+            tunnel.close().await;
+            server.abort();
+        })
+        .await
+        .expect("RSA key must authenticate");
     }
 
     #[tokio::test]

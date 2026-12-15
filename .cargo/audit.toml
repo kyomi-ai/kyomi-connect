@@ -5,8 +5,4 @@
 ignore = [
     # Owner: Connect maintainers. Review by: 2026-10-27. Follow-up: KYO-855.
     "RUSTSEC-2023-0071",
-
-    # Owner: Connect maintainers. Review by: 2026-10-27. Follow-up: KYO-212.
-    "RUSTSEC-2026-0154",
-    "RUSTSEC-2026-0153",
 ]
