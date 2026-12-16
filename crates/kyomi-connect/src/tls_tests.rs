@@ -50,7 +50,12 @@ fn startup_provider_and_verified_tls_websocket() {
 
     assert!(rustls::crypto::CryptoProvider::get_default().is_none());
     super::install_crypto_provider();
-    assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    let installed = rustls::crypto::CryptoProvider::get_default().expect("installed");
+    assert_eq!(
+        installed.kx_groups[0].name(),
+        rustls::NamedGroup::X25519MLKEM768,
+        "installed provider must be aws-lc-rs with post-quantum key exchange first"
+    );
 
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -63,8 +68,14 @@ fn startup_provider_and_verified_tls_websocket() {
     });
 }
 
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 async fn verified_handshake(host: &str, trust_ca: bool, succeeds: bool) {
-    let server_config = rustls::ServerConfig::builder()
+    let server_config = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(CERT.to_vec())],
@@ -79,7 +90,19 @@ async fn verified_handshake(host: &str, trust_ca: bool, succeeds: bool) {
             .accept(tcp)
             .await
         {
-            Ok(tls) => tokio_tungstenite::accept_async(tls).await.is_ok(),
+            Ok(tls) => {
+                // The post-quantum hybrid group is what aws-lc-rs adds over the
+                // old ring provider; a successful handshake must have used it.
+                assert_eq!(
+                    tls.get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .expect("handshake completed")
+                        .name(),
+                    rustls::NamedGroup::X25519MLKEM768
+                );
+                tokio_tungstenite::accept_async(tls).await.is_ok()
+            }
             Err(_) => false,
         }
     });
@@ -90,7 +113,9 @@ async fn verified_handshake(host: &str, trust_ca: bool, succeeds: bool) {
     }
     // Only the trust anchors differ from connect_async's bundled public roots;
     // this builder still selects the process provider and verifies name/chain.
-    let client_config = rustls::ClientConfig::builder()
+    let client_config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let result = tokio_tungstenite::connect_async_tls_with_config(

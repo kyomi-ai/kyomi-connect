@@ -592,9 +592,12 @@ mod portable_transport_tests {
         },
     };
 
+    fn aws_lc_provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+        Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider())
+    }
+
     #[tokio::test]
     async fn native_tunnel_tls_retains_uri_identity_and_trust() {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
         for (host, trusted, expected) in [
             ("db.example.test", true, true),
             ("other.example.test", true, false),
@@ -608,7 +611,9 @@ mod portable_transport_tests {
                 include_bytes!("../../tests/fixtures/tls/db.key.der").to_vec(),
             ));
             let tls = TlsAcceptor::from(Arc::new(
-                ServerConfig::builder()
+                ServerConfig::builder_with_provider(aws_lc_provider())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
                     .with_no_client_auth()
                     .with_single_cert(vec![cert.clone()], key)
                     .unwrap(),
@@ -638,7 +643,9 @@ mod portable_transport_tests {
                     )
                     .unwrap();
             }
-            let config = ClientConfig::builder()
+            let config = ClientConfig::builder_with_provider(aws_lc_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             let connector = hyper_rustls::HttpsConnectorBuilder::new()

@@ -1,7 +1,7 @@
-/// Select a provider before any TLS client is created. Datasource dependencies
-/// enable both Rustls providers, so Rustls cannot choose one automatically.
+/// Select the aws-lc-rs provider (with post-quantum key exchange) before any TLS
+/// client is created, so every Rustls config in the process uses it.
 pub(crate) fn install_crypto_provider() {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Rustls crypto provider must be installed once at startup");
 }

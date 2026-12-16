@@ -13,7 +13,7 @@ axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.6", features = ["cors", "limit", "normalize-path", "set-header", "trace"] }
 
 # Database drivers (optional, feature-gated)
-sqlx-core = { version = "=0.9.1", features = ["_rt-tokio", "_tls-rustls-ring-webpki", "uuid", "chrono", "json", "rust_decimal"] }
+sqlx-core = { version = "=0.9.1", features = ["_rt-tokio", "_tls-rustls-aws-lc-rs", "uuid", "chrono", "json", "rust_decimal"] }
 sqlx-postgres = { version = "=0.9.1", features = ["uuid", "chrono", "json", "rust_decimal"] }
 sqlx-mysql = { version = "=0.9.1", features = ["rsa", "uuid", "chrono", "json", "rust_decimal"] }
 tiberius = { version = "0.13", default-features = false, features = ["tds73", "chrono", "rustls"] }
@@ -63,7 +63,7 @@ tonic = { version = "0.14", default-features = false, features = ["transport", "
 
 # DataFusion (universal query engine, optional for adapter pattern)
 datafusion = { version = "52", default-features = false, features = ["sql"] }
-clickhouse = { version = "0.13", default-features = false, features = ["rustls-tls-ring", "rustls-tls-webpki-roots"] }
+clickhouse = { version = "0.13", default-features = false, features = ["rustls-tls-aws-lc", "rustls-tls-webpki-roots"] }
 
 # Utilities
 anyhow = "1"
@@ -75,7 +75,7 @@ futures-util = "0.3"
 rand = "0.9"
 http = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "webpki-roots", "http1", "tls12"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "webpki-roots", "http1", "tls12"] }
 tower-service = "0.3"
 
 # Internal crates

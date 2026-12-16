@@ -1070,17 +1070,15 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
     #[tokio::test]
     async fn reqwest_ip_literal_rejects_wrong_tls_identity_over_tunnel() {
         use tokio_rustls::TlsAcceptor;
-        use tokio_rustls::rustls::ServerConfig;
         use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
         let cert =
             CertificateDer::from(include_bytes!("../tests/fixtures/tls/db.cert.der").to_vec());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             include_bytes!("../tests/fixtures/tls/db.key.der").to_vec(),
         ));
         let tls = TlsAcceptor::from(Arc::new(
-            ServerConfig::builder()
+            tls_server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap(),
@@ -1131,10 +1129,8 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         use crate::sqlx::Connection;
         use crate::sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
         use tokio_rustls::TlsAcceptor;
-        use tokio_rustls::rustls::ServerConfig;
         use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
         let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/");
         let cert =
             CertificateDer::from(include_bytes!("../tests/fixtures/tls/db.cert.der").to_vec());
@@ -1142,7 +1138,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             include_bytes!("../tests/fixtures/tls/db.key.der").to_vec(),
         ));
         let tls = TlsAcceptor::from(Arc::new(
-            ServerConfig::builder()
+            tls_server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap(),
@@ -1155,7 +1151,23 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             tcp.read_exact(&mut ssl_request).await.unwrap();
             assert_eq!(ssl_request, [0, 0, 0, 8, 4, 210, 22, 47]);
             tcp.write_all(b"S").await.unwrap();
-            tls.accept(tcp).await.is_ok()
+            match tls.accept(tcp).await {
+                Ok(stream) => {
+                    // sqlx's aws-lc-rs client offers the post-quantum hybrid group
+                    // the old ring provider lacked.
+                    assert_eq!(
+                        stream
+                            .get_ref()
+                            .1
+                            .negotiated_key_exchange_group()
+                            .expect("handshake completed")
+                            .name(),
+                        tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+                    );
+                    true
+                }
+                Err(_) => false,
+            }
         });
         let mut tunnel = SshTunnel {
             local_addr: addr,
@@ -1291,19 +1303,30 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         assert!(result.is_err(), "mock server closes before login completes");
     }
 
+    /// Server-side TLS config builder on the aws-lc-rs provider, which is also
+    /// installed as the process default: reqwest keeps a ring fallback, so both
+    /// providers are compiled and the sqlx verifier needs an explicit default.
+    fn tls_server_config_builder() -> tokio_rustls::rustls::ConfigBuilder<
+        tokio_rustls::rustls::ServerConfig,
+        tokio_rustls::rustls::WantsVerifier,
+    > {
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+    }
+
     fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
-        use tokio_rustls::rustls::{
-            ServerConfig,
-            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
-        };
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         let cert =
             CertificateDer::from(include_bytes!("../tests/fixtures/tls/db.cert.der").to_vec());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             include_bytes!("../tests/fixtures/tls/db.key.der").to_vec(),
         ));
         tokio_rustls::TlsAcceptor::from(Arc::new(
-            ServerConfig::builder()
+            tls_server_config_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap(),
