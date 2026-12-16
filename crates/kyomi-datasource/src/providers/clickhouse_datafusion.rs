@@ -592,12 +592,15 @@ mod portable_transport_tests {
         },
     };
 
-    fn aws_lc_provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
-        Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider())
+    fn aws_lc_provider() -> tokio_rustls::rustls::crypto::CryptoProvider {
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
     }
 
     #[tokio::test]
     async fn native_tunnel_tls_retains_uri_identity_and_trust() {
+        // Production's `with_webpki_roots()` builds its client from the process
+        // default provider, so the client here is built from it too.
+        let _ = aws_lc_provider().install_default();
         for (host, trusted, expected) in [
             ("db.example.test", true, true),
             ("other.example.test", true, false),
@@ -611,7 +614,7 @@ mod portable_transport_tests {
                 include_bytes!("../../tests/fixtures/tls/db.key.der").to_vec(),
             ));
             let tls = TlsAcceptor::from(Arc::new(
-                ServerConfig::builder_with_provider(aws_lc_provider())
+                ServerConfig::builder_with_provider(Arc::new(aws_lc_provider()))
                     .with_safe_default_protocol_versions()
                     .unwrap()
                     .with_no_client_auth()
@@ -652,11 +655,15 @@ mod portable_transport_tests {
                     )
                     .unwrap();
             }
-            let config = ClientConfig::builder_with_provider(aws_lc_provider())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let config = ClientConfig::builder_with_provider(
+                tokio_rustls::rustls::crypto::CryptoProvider::get_default()
+                    .expect("installed above")
+                    .clone(),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
             let connector = hyper_rustls::HttpsConnectorBuilder::new()
                 .with_tls_config(config)
                 .https_or_http()

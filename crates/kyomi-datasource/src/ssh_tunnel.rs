@@ -1319,18 +1319,22 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
     }
 
     fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
+        tls_acceptor_with_alpn(Vec::new())
+    }
+
+    fn tls_acceptor_with_alpn(alpn: Vec<Vec<u8>>) -> tokio_rustls::TlsAcceptor {
         use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         let cert =
             CertificateDer::from(include_bytes!("../tests/fixtures/tls/db.cert.der").to_vec());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             include_bytes!("../tests/fixtures/tls/db.key.der").to_vec(),
         ));
-        tokio_rustls::TlsAcceptor::from(Arc::new(
-            tls_server_config_builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key)
-                .unwrap(),
-        ))
+        let mut config = tls_server_config_builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        config.alpn_protocols = alpn;
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
     }
 
     fn test_tunnel(addr: SocketAddr) -> SshTunnel {
@@ -1343,6 +1347,74 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             #[cfg(unix)]
             unix_socket: None,
         }
+    }
+
+    /// SQL Server over the tunnel: tiberius in `Strict` (TDS 8.0) mode starts with
+    /// a plain TLS handshake (ALPN `tds/8.0`) on the same rustls provider
+    /// resolution as the production `Required` mode.
+    #[cfg(feature = "sqlserver")]
+    async fn sqlserver_tls_handshake(host: &str, trusted: bool) -> (bool, String) {
+        use tiberius::{AuthMethod, Config, EncryptionLevel};
+        use tokio_util::compat::TokioAsyncWriteCompatExt;
+        let tls = tls_acceptor_with_alpn(vec![b"tds/8.0".to_vec()]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            match tls.accept(tcp).await {
+                Ok(stream) => {
+                    assert_eq!(
+                        stream
+                            .get_ref()
+                            .1
+                            .negotiated_key_exchange_group()
+                            .expect("handshake completed")
+                            .name(),
+                        tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+                    );
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        let mut config = Config::new();
+        config.host(host);
+        config.port(addr.port());
+        config.authentication(AuthMethod::sql_server("test", "test"));
+        config.encryption(EncryptionLevel::Strict);
+        if trusted {
+            config.trust_cert_ca(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/tls/db.cert.pem"
+            ));
+        }
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (result, accepted) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                tiberius::Client::connect(config, tcp.compat_write()),
+                server
+            )
+        })
+        .await
+        .expect("SQL Server TLS handshake timed out");
+        (
+            accepted.unwrap(),
+            result
+                .err()
+                .expect("fixture ends after TLS handshake")
+                .to_string(),
+        )
+    }
+
+    #[cfg(feature = "sqlserver")]
+    #[tokio::test]
+    async fn sqlserver_tls_over_tunnel_validates_database_certificate_and_hostname() {
+        let (accepted, error) = sqlserver_tls_handshake("db.example.test", true).await;
+        assert!(accepted, "valid database certificate rejected: {error}");
+        let (accepted, error) = sqlserver_tls_handshake("other.example.test", true).await;
+        assert!(!accepted, "{error}");
+        let (accepted, error) = sqlserver_tls_handshake("db.example.test", false).await;
+        assert!(!accepted, "{error}");
     }
 
     #[cfg(all(unix, feature = "mysql"))]

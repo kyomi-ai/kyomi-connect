@@ -113,11 +113,15 @@ async fn verified_handshake(host: &str, trust_ca: bool, succeeds: bool) {
     }
     // Only the trust anchors differ from connect_async's bundled public roots;
     // this builder still selects the process provider and verifies name/chain.
-    let client_config = rustls::ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .expect("startup installed the provider")
+            .clone(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let result = tokio_tungstenite::connect_async_tls_with_config(
         format!("wss://{host}:{port}/connect/v1"),
         None,
