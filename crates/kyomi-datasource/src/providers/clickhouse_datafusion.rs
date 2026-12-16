@@ -592,9 +592,15 @@ mod portable_transport_tests {
         },
     };
 
+    fn aws_lc_provider() -> tokio_rustls::rustls::crypto::CryptoProvider {
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+    }
+
     #[tokio::test]
     async fn native_tunnel_tls_retains_uri_identity_and_trust() {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        // Production's `with_webpki_roots()` builds its client from the process
+        // default provider, so the client here is built from it too.
+        let _ = aws_lc_provider().install_default();
         for (host, trusted, expected) in [
             ("db.example.test", true, true),
             ("other.example.test", true, false),
@@ -608,7 +614,9 @@ mod portable_transport_tests {
                 include_bytes!("../../tests/fixtures/tls/db.key.der").to_vec(),
             ));
             let tls = TlsAcceptor::from(Arc::new(
-                ServerConfig::builder()
+                ServerConfig::builder_with_provider(Arc::new(aws_lc_provider()))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
                     .with_no_client_auth()
                     .with_single_cert(vec![cert.clone()], key)
                     .unwrap(),
@@ -619,6 +627,15 @@ mod portable_transport_tests {
                 let (tcp, _) = listener.accept().await.unwrap();
                 match tls.accept(tcp).await {
                     Ok(mut stream) => {
+                        assert_eq!(
+                            stream
+                                .get_ref()
+                                .1
+                                .negotiated_key_exchange_group()
+                                .unwrap()
+                                .name(),
+                            tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+                        );
                         let mut request = [0; 4096];
                         assert!(stream.read(&mut request).await.unwrap() > 0);
                         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
@@ -638,9 +655,15 @@ mod portable_transport_tests {
                     )
                     .unwrap();
             }
-            let config = ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let config = ClientConfig::builder_with_provider(
+                tokio_rustls::rustls::crypto::CryptoProvider::get_default()
+                    .expect("installed above")
+                    .clone(),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
             let connector = hyper_rustls::HttpsConnectorBuilder::new()
                 .with_tls_config(config)
                 .https_or_http()

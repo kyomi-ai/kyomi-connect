@@ -1,6 +1,6 @@
 [package]
 name = "kyomi-datasource"
-version = "1.7.0"
+version = "1.7.1"
 edition = "2024"
 description = "Database provider implementations for Kyomi Connect"
 license = "Apache-2.0"
@@ -82,4 +82,4 @@ http = { workspace = true, optional = true }
 [dev-dependencies]
 # HTTP mock server for testing OAuth token exchange
 wiremock = "0.6"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
