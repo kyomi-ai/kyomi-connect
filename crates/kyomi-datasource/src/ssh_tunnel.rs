@@ -1413,8 +1413,10 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         assert!(accepted, "valid database certificate rejected: {error}");
         let (accepted, error) = sqlserver_tls_handshake("other.example.test", true).await;
         assert!(!accepted, "{error}");
+        assert!(error.contains("not valid for name"), "{error}");
         let (accepted, error) = sqlserver_tls_handshake("db.example.test", false).await;
         assert!(!accepted, "{error}");
+        assert!(error.contains("UnknownIssuer"), "{error}");
     }
 
     #[cfg(all(unix, feature = "mysql"))]
