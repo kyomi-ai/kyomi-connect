@@ -3,7 +3,7 @@
 //! starts both in Docker, sets the `SSH_LIVE_*` variables and runs them.
 #![cfg(all(feature = "ssh", feature = "postgres"))]
 
-use kyomi_datasource::ssh_tunnel::{SshTunnel, SshTunnelConfig};
+use kyomi_datasource::ssh_tunnel::{SshTunnel, SshTunnelConfig, fetch_host_key};
 use sqlx_core::connection::Connection;
 use sqlx_core::row::Row;
 use sqlx_postgres::PgConnection;
@@ -75,7 +75,12 @@ async fn wrong_host_fingerprint_is_rejected() {
         .await
         .err()
         .expect("a wrong pinned fingerprint must be rejected");
-    assert!(err.to_string().contains("failed"), "got: {err}");
+    let message = err.to_string();
+    assert!(
+        message.contains("SSH host key changed")
+            && message.contains(&env("SSH_LIVE_HOST_FINGERPRINT")),
+        "got: {message}"
+    );
 }
 
 #[tokio::test]
@@ -96,4 +101,33 @@ async fn key_the_server_does_not_know_is_rejected() {
         err.to_string().contains("server rejected the key"),
         "got: {err}"
     );
+}
+
+#[tokio::test]
+#[ignore = "needs a live sshd; run scripts/ssh-tunnel-live-test.sh"]
+async fn fetched_host_key_is_the_servers_and_connects_when_confirmed() {
+    let info = fetch_host_key(&env("SSH_LIVE_HOST"), env("SSH_LIVE_PORT").parse().unwrap())
+        .await
+        .expect("the host key must be fetched");
+    // `SSH_LIVE_HOST_FINGERPRINT` comes from `ssh-keygen -lf` on the server's
+    // own ed25519 host key file, an independent source.
+    assert_eq!(info.fingerprint, env("SSH_LIVE_HOST_FINGERPRINT"));
+    assert_eq!(info.key_type, "ssh-ed25519");
+    let mut tunnel = SshTunnel::connect(
+        &config("SSH_LIVE_KEY_ED25519", Some(info.fingerprint)),
+        "unused",
+        5432,
+    )
+    .await
+    .expect("the confirmed fingerprint must connect");
+    tunnel.close().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live sshd; run scripts/ssh-tunnel-live-test.sh"]
+async fn unpinned_tunnel_still_connects() {
+    let mut tunnel = SshTunnel::connect(&config("SSH_LIVE_KEY_ED25519", None), "unused", 5432)
+        .await
+        .expect("a tunnel saved before pinning was required keeps connecting");
+    tunnel.close().await;
 }

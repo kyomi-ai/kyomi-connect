@@ -15,7 +15,7 @@
 //! | `ssl_ca` | string | — | PEM-encoded CA certificate (required for `verify-ca` / `verify-full`) |
 //! | `ssh_enabled` | bool | `false` | Whether to use SSH tunnel |
 //! | `ssh_passphrase` | string | — | Passphrase for an encrypted `ssh_private_key` |
-//! | `ssh_host_fingerprint` | string | — | Pinned bastion host key fingerprint (`SHA256:...`); any key accepted if unset |
+//! | `ssh_host_fingerprint` | string | — | Pinned bastion host key fingerprint (`SHA256:...`); new tunnels must set it, older unpinned ones still connect with a warning |
 //!
 //! ## Credentials
 //!
