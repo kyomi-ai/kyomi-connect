@@ -2471,3 +2471,241 @@ async fn a_failed_enterprise_renewal_names_the_refresh() {
         "{text}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// KYO-1017: kyomi_oauth renews itself when oauth_data carries the OAuth client
+// ---------------------------------------------------------------------------
+
+const CLIENT_SECRET: &str = "client-secret-must-never-leak";
+const USER_REFRESH_TOKEN_PREFIX: &str = "user-refresh-token-must-never-leak";
+
+/// A user context as Kyomi builds it once it adds the OAuth client to
+/// `oauth_data`. `with_client` false leaves the client out.
+fn kyomi_user_context(
+    access: &str,
+    refresh_token: &str,
+    valid_for_secs: i64,
+    with_client: bool,
+) -> crate::factory::UserContext {
+    let mut oauth_data = json!({
+        "google_oauth_tokens": {
+            "access_token": access,
+            "refresh_token": refresh_token,
+            "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(valid_for_secs)).to_rfc3339(),
+        }
+    });
+    if with_client {
+        oauth_data["google_oauth_client_id"] = json!("kyomi-client-id");
+        oauth_data["google_oauth_client_secret"] = json!(CLIENT_SECRET);
+    }
+    crate::factory::UserContext {
+        oauth_data: Some(oauth_data),
+        user_email: "u@example.com".into(),
+        workspace_id: "ws".into(),
+    }
+}
+
+fn unique_user_refresh_token() -> String {
+    format!("{USER_REFRESH_TOKEN_PREFIX}-{}", uuid::Uuid::new_v4())
+}
+
+async fn kyomi_provider(
+    google: &ExpiringGoogle,
+    user_context: &crate::factory::UserContext,
+) -> BigQueryProvider {
+    BigQueryProvider::new_with_endpoints(
+        &json!({"billing_project": "bill"}),
+        &json!({}),
+        Some(user_context),
+        &endpoints(&google.server),
+    )
+    .await
+    .expect("provider")
+    .with_api_bases(
+        &format!("{}/bigquery/v2", google.server.uri()),
+        &format!("{}/rm/v1", google.server.uri()),
+    )
+}
+
+#[tokio::test]
+async fn a_kyomi_oauth_stream_that_outlives_its_token_renews_and_continues() {
+    let google = ExpiringGoogle::start_valid(3600, "given-token").await;
+    let refresh_token = unique_user_refresh_token();
+    let provider = kyomi_provider(
+        &google,
+        &kyomi_user_context("given-token", &refresh_token, 3600, true),
+    )
+    .await;
+    // The user's own token is good, so nothing is refreshed up front.
+    assert_eq!(token_requests(&google.server).await, 0);
+    google.expire_during_query_into("tok-1");
+
+    let events = run_stream(&provider).await.expect("stream survives expiry");
+
+    assert!(events > 0);
+    let refreshes: Vec<_> = google
+        .server
+        .received_requests()
+        .await
+        .expect("recording")
+        .into_iter()
+        .filter(|r| r.url.path() == "/token")
+        .map(|r| form_of(&r))
+        .collect();
+    assert_eq!(refreshes.len(), 1);
+    assert_eq!(refreshes[0]["grant_type"], "refresh_token");
+    assert_eq!(refreshes[0]["refresh_token"], refresh_token);
+    assert_eq!(refreshes[0]["client_id"], "kyomi-client-id");
+    assert_eq!(refreshes[0]["client_secret"], CLIENT_SECRET);
+    assert_eq!(google.rejections(), 1);
+}
+
+#[tokio::test]
+async fn a_kyomi_oauth_query_that_outlives_its_token_renews_and_continues() {
+    let google = ExpiringGoogle::start_valid(3600, "given-token").await;
+    let provider = kyomi_provider(
+        &google,
+        &kyomi_user_context("given-token", &unique_user_refresh_token(), 3600, true),
+    )
+    .await;
+    google.expire_during_query_into("tok-1");
+
+    run_query(&provider).await.expect("query survives expiry");
+
+    assert_eq!(token_requests(&google.server).await, 1);
+    assert_eq!(google.rejections(), 1);
+}
+
+#[tokio::test]
+async fn a_kyomi_oauth_token_close_to_expiry_is_renewed_before_the_request() {
+    let google = ExpiringGoogle::start_valid(3600, "tok-1").await;
+    let provider = kyomi_provider(
+        &google,
+        &kyomi_user_context("stale-token", &unique_user_refresh_token(), 60, true),
+    )
+    .await;
+
+    run_query(&provider).await.expect("query");
+
+    assert_eq!(token_requests(&google.server).await, 1);
+    assert_eq!(google.rejections(), 0);
+}
+
+#[tokio::test]
+async fn kyomi_oauth_without_the_oauth_client_gives_the_named_error_and_does_not_retry() {
+    let google = ExpiringGoogle::start_valid(3600, "never-matches").await;
+    let provider = kyomi_provider(
+        &google,
+        &kyomi_user_context("given-token", &unique_user_refresh_token(), 3600, false),
+    )
+    .await;
+
+    let err = run_query(&provider).await.expect_err("rejected");
+
+    let text = message(&err);
+    assert!(text.contains("Google sign-in token"), "{text}");
+    assert!(text.contains("no refresh token and OAuth client"), "{text}");
+    assert!(text.contains("Sign in with Google again"), "{text}");
+    assert_eq!(google.bigquery_requests().await, 1, "no retry");
+    assert_eq!(token_requests(&google.server).await, 0);
+}
+
+#[tokio::test]
+async fn the_oauth_client_secret_and_refresh_token_never_reach_debug_output_or_errors() {
+    let google = ExpiringGoogle::start_valid(3600, "given-token").await;
+    let refresh_token = unique_user_refresh_token();
+    let provider = kyomi_provider(
+        &google,
+        &kyomi_user_context("given-token", &refresh_token, 3600, true),
+    )
+    .await;
+    let shown = format!("{provider:?}");
+    assert!(!shown.contains(CLIENT_SECRET), "{shown}");
+    assert!(!shown.contains(&refresh_token), "{shown}");
+    assert!(!shown.contains("given-token"), "{shown}");
+
+    // Google refuses the refresh: the error says why but repeats no secret.
+    google.server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "Token has been expired or revoked."
+        })))
+        .mount(&google.server)
+        .await;
+    Mock::given(path_regex_queries())
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({"error": {"message": "x"}})))
+        .mount(&google.server)
+        .await;
+    let err = run_query(&provider).await.expect_err("renewal fails");
+
+    let text = message(&err);
+    assert!(
+        text.contains("Could not renew the Google sign-in token"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Token has been expired or revoked."),
+        "{text}"
+    );
+    assert!(!text.contains(CLIENT_SECRET), "{text}");
+    assert!(!text.contains(&refresh_token), "{text}");
+    let debug_error = format!("{err:?}");
+    assert!(!debug_error.contains(CLIENT_SECRET), "{debug_error}");
+}
+
+// ---------------------------------------------------------------------------
+// KYO-1017: the token cache does not grow without bound
+// ---------------------------------------------------------------------------
+
+fn slot_exists(key: &AdcCacheKey) -> bool {
+    ADC_TOKENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(key)
+}
+
+async fn put_token(key: &AdcCacheKey, clock: &Clock, token: &str, expires_in: Duration) {
+    let token = token.to_string();
+    cached_or_refresh(key.clone(), clock, || async move {
+        Ok(Fresh {
+            token,
+            expires_in,
+            quota_project: None,
+            credential_project: None,
+        })
+    })
+    .await
+    .expect("token");
+}
+
+fn test_key() -> AdcCacheKey {
+    AdcCacheKey::for_refresh_token(&uuid::Uuid::new_v4().to_string(), "cache-bound-test")
+}
+
+#[tokio::test]
+async fn adding_a_slot_drops_unused_slots_whose_token_has_expired() {
+    let clock = Clock::default();
+    let (expired, fresh, held) = (test_key(), test_key(), test_key());
+    // A zero lifetime is already over when the next slot is added.
+    put_token(&expired, &clock, "t-expired", Duration::ZERO).await;
+    put_token(&fresh, &clock, "t-fresh", Duration::from_secs(7200)).await;
+    put_token(&held, &clock, "t-held", Duration::ZERO).await;
+    // A request is still using this slot.
+    let in_use = ADC_TOKENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&held)
+        .cloned()
+        .expect("slot");
+
+    let newcomer = test_key();
+    put_token(&newcomer, &clock, "t-new", Duration::from_secs(600)).await;
+
+    assert!(!slot_exists(&expired), "an expired, unused slot is dropped");
+    assert!(slot_exists(&fresh), "a slot with a good token stays");
+    assert!(slot_exists(&held), "a slot in use stays");
+    assert!(slot_exists(&newcomer));
+    drop(in_use);
+}

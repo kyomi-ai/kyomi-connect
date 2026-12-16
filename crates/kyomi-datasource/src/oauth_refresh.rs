@@ -145,17 +145,17 @@ pub(crate) const TOKEN_EXPIRY_BUFFER_SECS: i64 = 300;
 ///
 /// Returns `false` (still valid) if the token has enough remaining lifetime.
 pub fn is_token_expired(credentials: &Value, buffer_secs: i64) -> bool {
-    remaining_validity(credentials, buffer_secs).is_none()
+    remaining_validity(credentials.get("oauth_token_expiry"), buffer_secs).is_none()
 }
 
-/// How long the OAuth access token in `credentials` stays valid, less
+/// How long an access token with the recorded `expiry` stays valid, less
 /// `buffer_secs`; `None` when it has expired, is inside the buffer, or has no
-/// readable `oauth_token_expiry` (treated as expired to be safe).
+/// readable expiry (treated as expired to be safe).
 pub(crate) fn remaining_validity(
-    credentials: &Value,
+    expiry: Option<&Value>,
     buffer_secs: i64,
 ) -> Option<std::time::Duration> {
-    let expiry = parse_token_expiry(credentials.get("oauth_token_expiry")?)?;
+    let expiry = parse_token_expiry(expiry?)?;
     let usable_until = expiry - chrono::Duration::seconds(buffer_secs);
     (usable_until - Utc::now())
         .to_std()

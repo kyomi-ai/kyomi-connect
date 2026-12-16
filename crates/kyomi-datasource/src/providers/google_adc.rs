@@ -828,6 +828,29 @@ struct TokenSlot {
 static ADC_TOKENS: LazyLock<Mutex<HashMap<AdcCacheKey, Arc<TokenSlot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The slot for `key`. Adding a slot first drops every slot whose token has
+/// expired and that nothing is using, so the cache holds only credentials in
+/// use or still good (it holds per-user and service account tokens on a
+/// shared server).
+fn slot_for(key: &AdcCacheKey, now: Instant) -> Arc<TokenSlot> {
+    let mut slots = ADC_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = slots.get(key) {
+        return slot.clone();
+    }
+    slots.retain(|_, slot| {
+        // `strong_count` 1: only the map holds it, so no request is waiting
+        // on or refreshing it.
+        Arc::strong_count(slot) > 1
+            || slot
+                .cached
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|cached| cached.expires_at > now)
+    });
+    slots.entry(key.clone()).or_default().clone()
+}
+
 /// Drop a credential's cached token because Google answered 401 for
 /// `rejected`. Only that token is dropped: a newer one already cached for the
 /// credential is kept.
@@ -875,12 +898,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Fresh, Error>>,
 {
-    let slot: Arc<TokenSlot> = ADC_TOKENS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(key.clone())
-        .or_default()
-        .clone();
+    let slot = slot_for(&key, clock.now());
     let _refreshing = slot.refresh.lock().await;
 
     if let Some(cached) = slot

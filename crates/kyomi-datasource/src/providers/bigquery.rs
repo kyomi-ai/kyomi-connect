@@ -8,7 +8,7 @@
 //!
 //! | Mode | Description |
 //! |------|-------------|
-//! | `kyomi_oauth` | Kyomi's own Google OAuth — access token from `UserContext.oauth_data` |
+//! | `kyomi_oauth` | Kyomi's own Google OAuth — access token from `UserContext.oauth_data`; renewed in memory when `oauth_data` also carries the OAuth client ([`OAUTH_DATA_CLIENT_ID`], [`OAUTH_DATA_CLIENT_SECRET`]) |
 //! | `enterprise_oauth` | Per-datasource enterprise OAuth — token from `credentials["oauth_access_token"]` |
 //! | `service_account` | GCP service account key — JWT signed and exchanged for access token |
 //! | `adc` | Google Application Default Credentials of the machine running Kyomi (see [`super::google_adc`]) |
@@ -19,10 +19,10 @@
 //! [`super::google_token`]), so a provider, query or result stream that
 //! outlives an access token keeps working: tokens are renewed through the
 //! shared cache before they expire, and a request Google answers 401 is sent
-//! once more with a new token. `kyomi_oauth` tokens are supplied by the caller
-//! and cannot be renewed here; a 401 for one is reported as an expired sign-in.
-//! `enterprise_oauth` renews only when the credentials hold a refresh token
-//! and the connection holds the OAuth client.
+//! once more with a new token. `kyomi_oauth` and `enterprise_oauth` renew only
+//! when a refresh token and the OAuth client are present (see the table
+//! above); without them a 401 is reported as an expired sign-in or
+//! authorization.
 //!
 //! ## Connection Config
 //!
@@ -58,6 +58,16 @@ use crate::factory::UserContext;
 use crate::provider::{ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus};
 use crate::type_mapping::map_bigquery_type;
 use kyomi_connect_protocol::Error;
+
+/// Where `UserContext.oauth_data` carries the Google OAuth client id that
+/// issued the user's tokens. With [`OAUTH_DATA_CLIENT_SECRET`] and the user's
+/// `google_oauth_tokens.refresh_token` it lets a `kyomi_oauth` provider renew
+/// its access token itself.
+pub const OAUTH_DATA_CLIENT_ID: &str = "google_oauth_client_id";
+
+/// Where `UserContext.oauth_data` carries that OAuth client's secret. It is
+/// never logged, shown by `Debug` or put in an error.
+pub const OAUTH_DATA_CLIENT_SECRET: &str = "google_oauth_client_secret";
 
 /// Base URL for the BigQuery REST API v2.
 const BIGQUERY_API_BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
@@ -1427,6 +1437,10 @@ pub(crate) fn resolve_kyomi_oauth_token(
 /// (catalog refresh, query execution, project discovery, etc.).
 /// It handles every auth mode: kyomi_oauth, enterprise_oauth, service_account
 /// and adc.
+///
+/// The token comes from the shared cache and can have as little as five
+/// minutes left, where it used to be a fresh one with about an hour. A task
+/// that runs longer must call this again instead of holding the token.
 pub async fn resolve_access_token(
     connection_config: &Value,
     credentials: &Value,
@@ -1446,6 +1460,10 @@ pub async fn resolve_access_token(
 /// For `adc` the token comes from Application Default Credentials and carries
 /// the credential's `quota_project_id`. For every other mode it is exactly the
 /// token [`resolve_access_token`] returns, with no quota project.
+///
+/// The token comes from the shared cache and can have as little as five
+/// minutes left. A task that runs longer must call this again instead of
+/// holding the token.
 pub async fn resolve_google_access(
     connection_config: &Value,
     credentials: &Value,

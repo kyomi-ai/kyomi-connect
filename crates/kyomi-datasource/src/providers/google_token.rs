@@ -11,7 +11,7 @@
 //! | `adc` | the ADC chain and its cache |
 //! | `service_account` | a new JWT exchange, cached per key |
 //! | `enterprise_oauth` | a refresh-token grant, cached per refresh token; the token in the credentials is used until it is inside the expiry buffer |
-//! | `kyomi_oauth` | the token the caller supplied. This crate holds no OAuth client secret, so it cannot renew it |
+//! | `kyomi_oauth` | the same refresh-token grant when `oauth_data` carries the OAuth client ([`OAUTH_DATA_CLIENT_ID`](super::bigquery::OAUTH_DATA_CLIENT_ID), [`OAUTH_DATA_CLIENT_SECRET`](super::bigquery::OAUTH_DATA_CLIENT_SECRET)) beside the user's refresh token; otherwise the token the caller supplied, which cannot be renewed |
 //!
 //! When Google answers 401 the provider calls [`TokenSource::renewed_after_rejection`]
 //! once and retries the request with the token it returns. If there is none
@@ -23,7 +23,8 @@ use std::sync::Mutex;
 use serde_json::Value;
 
 use super::bigquery::{
-    BIGQUERY_SCOPES, ServiceAccountKey, exchange_service_account_grant, resolve_kyomi_oauth_token,
+    BIGQUERY_SCOPES, OAUTH_DATA_CLIENT_ID, OAUTH_DATA_CLIENT_SECRET, ServiceAccountKey,
+    exchange_service_account_grant, resolve_kyomi_oauth_token,
 };
 use super::google_adc::{
     self, AdcCacheKey, AdcEndpoints, Fresh, GoogleAccessToken, GrantError, ResolvedAdc,
@@ -44,8 +45,7 @@ enum Kind {
     /// A token the caller supplied that this crate cannot renew.
     Supplied {
         access: GoogleAccessToken,
-        /// What a 401 for it means, in the user's terms.
-        rejected: &'static str,
+        flavor: Flavor,
     },
     /// The ADC chain.
     Adc,
@@ -54,8 +54,9 @@ enum Kind {
         key: ServiceAccountKey,
         cache_key: AdcCacheKey,
     },
-    /// An enterprise OAuth refresh token.
-    EnterpriseOAuth {
+    /// A refresh token and the OAuth client it belongs to.
+    Refreshable {
+        flavor: Flavor,
         refresh_token: String,
         client_id: String,
         client_secret: String,
@@ -66,13 +67,36 @@ enum Kind {
     },
 }
 
+/// Which auth mode a refresh token belongs to, for the words of its errors.
+#[derive(Clone, Copy)]
+enum Flavor {
+    EnterpriseOAuth,
+    KyomiOAuth,
+}
+
+impl Flavor {
+    fn token(self) -> &'static str {
+        match self {
+            Self::EnterpriseOAuth => "enterprise OAuth access token",
+            Self::KyomiOAuth => "Google sign-in token",
+        }
+    }
+
+    fn fix(self) -> &'static str {
+        match self {
+            Self::EnterpriseOAuth => "Reconnect the datasource's Google authorization",
+            Self::KyomiOAuth => "Sign in with Google again",
+        }
+    }
+}
+
 impl std::fmt::Debug for TokenSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match &self.kind {
             Kind::Supplied { .. } => "supplied",
             Kind::Adc => "adc",
             Kind::ServiceAccount { .. } => "service_account",
-            Kind::EnterpriseOAuth { .. } => "enterprise_oauth",
+            Kind::Refreshable { .. } => "refreshable",
         };
         f.debug_struct("TokenSource").field("kind", &kind).finish()
     }
@@ -97,12 +121,10 @@ impl TokenSource {
             .and_then(Value::as_str)
             .unwrap_or("kyomi_oauth");
         let kind = match auth_mode {
-            "kyomi_oauth" => Kind::Supplied {
-                access: GoogleAccessToken::without_quota_project(resolve_kyomi_oauth_token(
-                    user_context,
-                )?),
-                rejected: "Google rejected your Google sign-in token (it has expired or been revoked). Sign in with Google again, then try again.",
-            },
+            "kyomi_oauth" => {
+                let token = resolve_kyomi_oauth_token(user_context)?;
+                Self::kyomi_kind(&endpoints, user_context, token)
+            }
             "enterprise_oauth" => {
                 let token = credentials
                     .get("oauth_access_token")
@@ -145,27 +167,58 @@ impl TokenSource {
         credentials: &Value,
         token: String,
     ) -> Kind {
-        let text = |v: &Value, name: &str| {
-            v.get(name)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        };
+        Self::refreshable_or_supplied(
+            endpoints,
+            Flavor::EnterpriseOAuth,
+            token,
+            non_empty(credentials, "oauth_refresh_token"),
+            non_empty(connection_config, "oauth_client_id"),
+            non_empty(connection_config, "oauth_client_secret"),
+            credentials.get("oauth_token_expiry"),
+        )
+    }
+
+    /// `kyomi_oauth` is renewable when `oauth_data` carries the user's refresh
+    /// token and the OAuth client that issued it; otherwise the token is used
+    /// as given.
+    fn kyomi_kind(
+        endpoints: &AdcEndpoints,
+        user_context: Option<&UserContext>,
+        token: String,
+    ) -> Kind {
+        let oauth_data = user_context.and_then(|ctx| ctx.oauth_data.as_ref());
+        let tokens = oauth_data.and_then(|d| d.get("google_oauth_tokens"));
+        Self::refreshable_or_supplied(
+            endpoints,
+            Flavor::KyomiOAuth,
+            token,
+            tokens.and_then(|t| non_empty(t, "refresh_token")),
+            oauth_data.and_then(|d| non_empty(d, OAUTH_DATA_CLIENT_ID)),
+            oauth_data.and_then(|d| non_empty(d, OAUTH_DATA_CLIENT_SECRET)),
+            tokens.and_then(|t| t.get("expires_at")),
+        )
+    }
+
+    fn refreshable_or_supplied(
+        endpoints: &AdcEndpoints,
+        flavor: Flavor,
+        token: String,
+        refresh_token: Option<String>,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+        expiry: Option<&Value>,
+    ) -> Kind {
         let access = GoogleAccessToken::without_quota_project(token);
-        let (Some(refresh_token), Some(client_id), Some(client_secret)) = (
-            text(credentials, "oauth_refresh_token"),
-            text(connection_config, "oauth_client_id"),
-            text(connection_config, "oauth_client_secret"),
-        ) else {
-            return Kind::Supplied {
-                access,
-                rejected: "Google rejected the enterprise OAuth access token (it has expired or been revoked), and this datasource has no refresh token and OAuth client to renew it. Reconnect the datasource's Google authorization.",
-            };
+        let (Some(refresh_token), Some(client_id), Some(client_secret)) =
+            (refresh_token, client_id, client_secret)
+        else {
+            return Kind::Supplied { access, flavor };
         };
-        let initial = remaining_validity(credentials, TOKEN_EXPIRY_BUFFER_SECS)
+        let initial = remaining_validity(expiry, TOKEN_EXPIRY_BUFFER_SECS)
             .map(|left| (access, endpoints.clock().now() + left));
         let cache_key = AdcCacheKey::for_refresh_token(&refresh_token, &client_id);
-        Kind::EnterpriseOAuth {
+        Kind::Refreshable {
+            flavor,
             refresh_token,
             client_id,
             client_secret,
@@ -201,7 +254,8 @@ impl TokenSource {
                 })
                 .await
             }
-            Kind::EnterpriseOAuth {
+            Kind::Refreshable {
+                flavor,
                 refresh_token,
                 client_id,
                 client_secret,
@@ -229,11 +283,12 @@ impl TokenSource {
                         ],
                     )
                     .await
-                    .map_err(enterprise_renewal_error)?;
+                    .map_err(|e| renewal_error(*flavor, e))?;
                     let expires_in = grant.expires_in.ok_or_else(|| {
-                        Error::Provider(
-                            "Google's enterprise OAuth refresh response had no expires_in".into(),
-                        )
+                        Error::Provider(format!(
+                            "Google's refresh response for the {} had no expires_in",
+                            flavor.token()
+                        ))
                     })?;
                     Ok(Fresh {
                         token: grant.access_token,
@@ -256,7 +311,7 @@ impl TokenSource {
     ) -> Result<Option<GoogleAccessToken>, Error> {
         match &self.kind {
             Kind::Supplied { .. } => return Ok(None),
-            Kind::EnterpriseOAuth { initial, .. } => {
+            Kind::Refreshable { initial, .. } => {
                 let mut initial = initial.lock().unwrap_or_else(|e| e.into_inner());
                 if initial
                     .as_ref()
@@ -275,22 +330,27 @@ impl TokenSource {
     /// The error for a 401 that renewing the token did not fix.
     pub(crate) fn rejected_error(&self) -> Error {
         match &self.kind {
-            Kind::Supplied { rejected, .. } => Error::Provider((*rejected).to_string()),
+            Kind::Supplied { flavor, .. } => Error::Provider(format!(
+                "Google rejected the {} (it has expired or been revoked), and there is no refresh token and OAuth client to renew it. {}, then try again.",
+                flavor.token(),
+                flavor.fix()
+            )),
             Kind::Adc => google_adc::login_expired_error(),
             Kind::ServiceAccount { .. } => Error::Provider(
                 "Google rejected the service account's access token even after the token was renewed. Check that the service account is enabled and has access to BigQuery."
                     .into(),
             ),
-            Kind::EnterpriseOAuth { .. } => Error::Provider(
-                "Google rejected the enterprise OAuth access token even after it was renewed. Reconnect the datasource's Google authorization."
-                    .into(),
-            ),
+            Kind::Refreshable { flavor, .. } => Error::Provider(format!(
+                "Google rejected the {} even after it was renewed. {}.",
+                flavor.token(),
+                flavor.fix()
+            )),
         }
     }
 }
 
-/// The error for a failed enterprise OAuth refresh, naming what Google said.
-fn enterprise_renewal_error(error: GrantError) -> Error {
+/// The error for a failed refresh-token grant, naming what Google said.
+fn renewal_error(flavor: Flavor, error: GrantError) -> Error {
     let cause = match error {
         GrantError::Timeout => "the request timed out".to_string(),
         GrantError::Network(e) => format!("Google could not be reached: {e}"),
@@ -303,6 +363,17 @@ fn enterprise_renewal_error(error: GrantError) -> Error {
         ),
     };
     Error::Provider(format!(
-        "Could not renew the enterprise OAuth access token: {cause}. Reconnect the datasource's Google authorization if this keeps happening."
+        "Could not renew the {}: {cause}. {} if this keeps happening.",
+        flavor.token(),
+        flavor.fix()
     ))
+}
+
+/// A non-empty string field of `value`.
+fn non_empty(value: &Value, name: &str) -> Option<String> {
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
