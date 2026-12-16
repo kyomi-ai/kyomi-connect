@@ -70,6 +70,40 @@ const LOGIN_COMMAND: &str = "gcloud auth application-default login";
 pub(crate) struct AdcEndpoints {
     token_url: String,
     iam_base: String,
+    clock: Clock,
+}
+
+/// The time the token cache judges expiry against. Production reads the
+/// system clock; tests can move it forward to expire a token without waiting.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Clock {
+    #[cfg(test)]
+    skew: Option<Arc<Mutex<Duration>>>,
+}
+
+impl Clock {
+    pub(crate) fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(skew) = &self.skew {
+            return Instant::now() + *skew.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        Instant::now()
+    }
+
+    /// A clock tests can move forward with [`Clock::advance`].
+    #[cfg(test)]
+    pub(crate) fn movable() -> Self {
+        Self {
+            skew: Some(Arc::new(Mutex::new(Duration::ZERO))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance(&self, by: Duration) {
+        if let Some(skew) = &self.skew {
+            *skew.lock().unwrap_or_else(|e| e.into_inner()) += by;
+        }
+    }
 }
 
 impl AdcEndpoints {
@@ -78,6 +112,7 @@ impl AdcEndpoints {
         Self {
             token_url: GOOGLE_TOKEN_URL.to_string(),
             iam_base: IAM_CREDENTIALS_BASE.to_string(),
+            clock: Clock::default(),
         }
     }
 
@@ -87,11 +122,23 @@ impl AdcEndpoints {
         Self {
             token_url: token_url.to_string(),
             iam_base: iam_base.to_string(),
+            clock: Clock::default(),
         }
+    }
+
+    /// The same endpoints judging expiry against `clock`.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub(crate) fn token_url(&self) -> &str {
         &self.token_url
+    }
+
+    pub(crate) fn clock(&self) -> &Clock {
+        &self.clock
     }
 }
 
@@ -135,9 +182,22 @@ impl GoogleAccessToken {
     /// "login expired or revoked" error to show; for any other token there is
     /// no cache entry and the result is `None`.
     pub fn evict_rejected(&self) -> Option<Error> {
-        let key = self.cache_key.as_ref()?;
+        let key = self.cache_key.as_ref().filter(|k| k.is_adc())?;
         evict(key, &self.token);
         Some(login_expired_error())
+    }
+
+    /// Drop this token from the cache because Google rejected it (a newer
+    /// cached token is kept). False when it has no cache entry (a token the
+    /// caller supplied), so asking again cannot give a different one.
+    pub(crate) fn evict_cached(&self) -> bool {
+        match &self.cache_key {
+            Some(key) => {
+                evict(key, &self.token);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Set the bearer token and, when there is a quota project, the
@@ -693,16 +753,45 @@ pub(crate) enum AdcCacheKey {
     File(String),
     /// The metadata server host.
     Metadata(String),
+    /// SHA-256 (hex) of a `service_account` connection's key JSON and scopes.
+    ServiceAccount(String),
+    /// SHA-256 (hex) of an `enterprise_oauth` refresh token and client id.
+    Refresh(String),
 }
 
 impl AdcCacheKey {
     fn for_file(bytes: &[u8], scopes: &str) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        hasher.update([0u8]);
-        hasher.update(scopes.as_bytes());
-        Self::File(hex::encode(hasher.finalize()))
+        Self::File(hash_parts(&[bytes, scopes.as_bytes()]))
     }
+
+    /// The cache entry of a `service_account` connection.
+    pub(crate) fn for_service_account(key_json: &str, scopes: &str) -> Self {
+        Self::ServiceAccount(hash_parts(&[key_json.as_bytes(), scopes.as_bytes()]))
+    }
+
+    /// The cache entry of an `enterprise_oauth` connection's refresh token.
+    pub(crate) fn for_refresh_token(refresh_token: &str, client_id: &str) -> Self {
+        Self::Refresh(hash_parts(&[
+            refresh_token.as_bytes(),
+            client_id.as_bytes(),
+        ]))
+    }
+
+    /// True for a token that came from the ADC chain, whose rejection means
+    /// the gcloud login is the problem.
+    fn is_adc(&self) -> bool {
+        matches!(self, Self::File(_) | Self::Metadata(_))
+    }
+}
+
+/// SHA-256 (hex) of `parts`, separated so no two splits hash alike.
+fn hash_parts(parts: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+        hasher.update([0u8]);
+    }
+    hex::encode(hasher.finalize())
 }
 
 struct CachedToken {
@@ -712,8 +801,8 @@ struct CachedToken {
 }
 
 impl CachedToken {
-    fn is_fresh(&self) -> bool {
-        self.expires_at > Instant::now() + Duration::from_secs(TOKEN_EXPIRY_BUFFER_SECS as u64)
+    fn is_fresh(&self, now: Instant) -> bool {
+        self.expires_at > now + Duration::from_secs(TOKEN_EXPIRY_BUFFER_SECS as u64)
     }
 }
 
@@ -761,14 +850,21 @@ pub(crate) fn forget_metadata_tokens() {
 }
 
 /// A token just obtained from Google.
-struct Fresh {
-    token: String,
-    expires_in: Duration,
-    quota_project: Option<String>,
-    credential_project: Option<String>,
+pub(crate) struct Fresh {
+    pub(crate) token: String,
+    pub(crate) expires_in: Duration,
+    pub(crate) quota_project: Option<String>,
+    pub(crate) credential_project: Option<String>,
 }
 
-async fn cached_or_refresh<F, Fut>(key: AdcCacheKey, fetch: F) -> Result<ResolvedAdc, Error>
+/// The token cached for `key` while it has more than the expiry buffer left,
+/// else the one `fetch` gets (one fetch at a time per credential). Every auth
+/// mode's tokens go through here.
+pub(crate) async fn cached_or_refresh<F, Fut>(
+    key: AdcCacheKey,
+    clock: &Clock,
+    fetch: F,
+) -> Result<ResolvedAdc, Error>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Fresh, Error>>,
@@ -786,7 +882,7 @@ where
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .filter(|c| c.is_fresh())
+        .filter(|c| c.is_fresh(clock.now()))
     {
         return Ok(ResolvedAdc {
             access: cached.access.clone(),
@@ -801,7 +897,8 @@ where
         cache_key: Some(key),
     };
     // A lifetime too large to represent is never cached.
-    *slot.cached.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now()
+    *slot.cached.lock().unwrap_or_else(|e| e.into_inner()) = clock
+        .now()
         .checked_add(fresh.expires_in)
         .map(|expires_at| CachedToken {
             access: access.clone(),
@@ -827,13 +924,19 @@ pub(crate) async fn resolve(
     match locate_credentials().await? {
         Located::File(file) => {
             let key = file.cache_key.clone();
-            cached_or_refresh(key, || refresh_file(client, endpoints, file)).await
+            cached_or_refresh(key, endpoints.clock(), || {
+                refresh_file(client, endpoints, file)
+            })
+            .await
         }
         Located::Metadata { checked } => {
             let host = env_nonempty("GCE_METADATA_HOST")
                 .unwrap_or_else(|| DEFAULT_METADATA_HOST.to_string());
             let key = AdcCacheKey::Metadata(host.clone());
-            cached_or_refresh(key, || fetch_metadata_token(host, checked)).await
+            cached_or_refresh(key, endpoints.clock(), || {
+                fetch_metadata_token(host, checked)
+            })
+            .await
         }
     }
 }

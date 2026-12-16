@@ -57,6 +57,9 @@ pub mod bigquery;
 #[cfg(feature = "bigquery")]
 pub mod google_adc;
 
+#[cfg(feature = "bigquery")]
+pub(crate) mod google_token;
+
 #[cfg(feature = "flaredb")]
 pub mod flaredb;
 

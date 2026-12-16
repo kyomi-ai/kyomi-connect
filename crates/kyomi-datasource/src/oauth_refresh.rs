@@ -89,7 +89,13 @@ pub async fn ensure_valid_oauth_credentials(
 
     let refresh_result = match ds_type {
         DatasourceType::BigQuery => {
-            refresh_bigquery_enterprise(&client, refresh_token, connection_config).await
+            refresh_bigquery_enterprise(
+                &client,
+                GOOGLE_OAUTH_TOKEN_URL,
+                refresh_token,
+                connection_config,
+            )
+            .await
         }
         DatasourceType::Snowflake => {
             refresh_snowflake(&client, refresh_token, connection_config).await
@@ -132,6 +138,9 @@ pub async fn ensure_valid_oauth_credentials(
 // ---------------------------------------------------------------------------
 // Token expiry helpers
 // ---------------------------------------------------------------------------
+
+/// Google's OAuth2 token endpoint, where a BigQuery enterprise token refresh posts.
+const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
 /// Buffer in seconds before actual expiry when we consider the token expired.
 pub(crate) const TOKEN_EXPIRY_BUFFER_SECS: i64 = 300;
@@ -239,8 +248,9 @@ fn uses_per_datasource_oauth(ds_type: &DatasourceType) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Refresh a BigQuery enterprise OAuth token.
-async fn refresh_bigquery_enterprise(
+pub(crate) async fn refresh_bigquery_enterprise(
     client: &reqwest::Client,
+    token_url: &str,
     refresh_token: &str,
     connection_config: &Value,
 ) -> Result<Value, Error> {
@@ -270,7 +280,7 @@ async fn refresh_bigquery_enterprise(
         ("client_secret", client_secret),
     ];
 
-    post_token_request(client, "https://oauth2.googleapis.com/token", &params).await
+    post_token_request(client, token_url, &params).await
 }
 
 /// Refresh a Snowflake OAuth token.

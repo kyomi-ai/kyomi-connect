@@ -1745,7 +1745,9 @@ async fn a_401_with_a_body_that_is_not_json_still_gives_the_expired_login_messag
         message(&provider.test_connection().await.expect_err("401")),
         EXPIRED
     );
-    // The rejected token was evicted: the next provider refreshes again.
+    // Each 401 evicts the rejected token and gets one new one to retry with:
+    // the first request made the second token request, the next provider
+    // reused it, and the second request made the third.
     adc_provider(
         &server,
         adc_config(json!({"billing_project": "bill"})),
@@ -1757,7 +1759,7 @@ async fn a_401_with_a_body_that_is_not_json_still_gives_the_expired_login_messag
         message(&provider.list_projects().await.expect_err("401")),
         EXPIRED
     );
-    assert_eq!(token_requests(&server).await, 2);
+    assert_eq!(token_requests(&server).await, 3);
 }
 
 #[tokio::test]
@@ -1944,5 +1946,496 @@ async fn the_metadata_probe_ignores_proxy_settings() {
         "child failed:\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// KYO-1017: a provider that outlives its access token
+// ---------------------------------------------------------------------------
+
+/// Google as a provider sees it once an access token expires: a token
+/// endpoint that hands out `tok-1`, `tok-2`, ... and a BigQuery API that
+/// accepts only the token currently marked valid and answers 401 to any other.
+struct ExpiringGoogle {
+    server: MockServer,
+    valid: std::sync::Arc<std::sync::Mutex<String>>,
+    /// When set, the token that becomes valid as soon as a job is submitted
+    /// (the old one expires while the query runs).
+    expire_on_submit: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// How many BigQuery requests were answered 401.
+    rejected: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ExpiringGoogle {
+    async fn start(expires_in: u64) -> Self {
+        Self::start_valid(expires_in, "tok-1").await
+    }
+
+    async fn start_valid(expires_in: u64, valid_token: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let server = MockServer::start().await;
+        let issued = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(move |_: &Request| {
+                let n = issued.fetch_add(1, Ordering::SeqCst) + 1;
+                token_response(&format!("tok-{n}"), expires_in)
+            })
+            .mount(&server)
+            .await;
+        let valid = Arc::new(Mutex::new(valid_token.to_string()));
+        let expire_on_submit = Arc::new(Mutex::new(None::<String>));
+        let rejected = Arc::new(AtomicUsize::new(0));
+        let (accepted, next, refused) = (valid.clone(), expire_on_submit.clone(), rejected.clone());
+        Mock::given(wiremock::matchers::path_regex(r"^/bigquery/v2/"))
+            .respond_with(move |req: &Request| {
+                let bearer = req
+                    .headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                if bearer != format!("Bearer {}", accepted.lock().expect("lock")) {
+                    refused.fetch_add(1, Ordering::SeqCst);
+                    return ResponseTemplate::new(401).set_body_json(json!({
+                        "error": {"code": 401, "message": "Invalid Credentials", "status": "UNAUTHENTICATED"}
+                    }));
+                }
+                let path = req.url.path();
+                if req.method == wiremock::http::Method::POST {
+                    if let Some(token) = next.lock().expect("lock").take() {
+                        *accepted.lock().expect("lock") = token;
+                    }
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "jobReference": {"jobId": "job-1", "location": "US"},
+                        "status": {"state": "RUNNING"},
+                    }))
+                } else if path.contains("/jobs/") {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "jobReference": {"jobId": "job-1", "location": "US"},
+                        "status": {"state": "DONE"},
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "jobComplete": true,
+                        "schema": {"fields": [{"name": "n", "type": "INTEGER"}]},
+                        "rows": [{"f": [{"v": "1"}]}],
+                        "totalRows": "1",
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+        Self {
+            server,
+            valid,
+            expire_on_submit,
+            rejected,
+        }
+    }
+
+    /// Google stops accepting the old token and accepts `token`.
+    fn expire_into(&self, token: &str) {
+        *self.valid.lock().expect("lock") = token.to_string();
+    }
+
+    /// The token in use expires once a job has been submitted.
+    fn expire_during_query_into(&self, token: &str) {
+        *self.expire_on_submit.lock().expect("lock") = Some(token.to_string());
+    }
+
+    fn rejections(&self) -> usize {
+        self.rejected.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn bigquery_requests(&self) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .expect("recording")
+            .iter()
+            .filter(|r| r.url.path().starts_with("/bigquery/"))
+            .count()
+    }
+}
+
+fn service_account_config() -> Value {
+    json!({
+        "auth_mode": "service_account",
+        "billing_project": "bill",
+        "service_account_json": service_account_json(json!({})),
+    })
+}
+
+fn enterprise_config() -> Value {
+    json!({
+        "auth_mode": "enterprise_oauth",
+        "billing_project": "bill",
+        "oauth_client_id": "client-id",
+        "oauth_client_secret": "client-secret",
+    })
+}
+
+fn enterprise_credentials(access: &str, valid_for_secs: i64) -> Value {
+    json!({
+        "oauth_access_token": access,
+        "oauth_refresh_token": format!("refresh-{}", uuid::Uuid::new_v4()),
+        "oauth_token_expiry": (chrono::Utc::now() + chrono::Duration::seconds(valid_for_secs)).to_rfc3339(),
+    })
+}
+
+async fn clocked_provider(
+    google: &ExpiringGoogle,
+    clock: &Clock,
+    config: Value,
+    credentials: Value,
+) -> BigQueryProvider {
+    let endpoints = endpoints(&google.server).with_clock(clock.clone());
+    BigQueryProvider::new_with_endpoints(&config, &credentials, None, &endpoints)
+        .await
+        .expect("provider")
+        .with_api_bases(
+            &format!("{}/bigquery/v2", google.server.uri()),
+            &format!("{}/rm/v1", google.server.uri()),
+        )
+}
+
+/// Run a query; a query that ends in an error is an `Err` carrying its text.
+async fn run_query(provider: &BigQueryProvider) -> Result<crate::provider::QueryResult, Error> {
+    let result = provider
+        .execute_query("SELECT 1 AS n", None, None, false, None)
+        .await?;
+    match (&result.status, &result.error) {
+        (crate::provider::QueryStatus::Error, error) => Err(Error::Provider(
+            error.clone().unwrap_or_else(|| "query failed".into()),
+        )),
+        _ => Ok(result),
+    }
+}
+
+async fn run_stream(provider: &BigQueryProvider) -> Result<usize, Error> {
+    let mut stream = provider
+        .execute_query_stream_arrow("SELECT 1 AS n", None, None, false, None)
+        .await?;
+    let mut events = 0;
+    while let Some(event) = stream.next().await {
+        event?;
+        events += 1;
+    }
+    Ok(events)
+}
+
+#[tokio::test]
+async fn service_account_provider_keeps_working_after_its_token_expires() {
+    let google = ExpiringGoogle::start(3600).await;
+    let provider = adc_provider(&google.server, service_account_config(), json!({}))
+        .await
+        .expect("provider");
+    assert!(provider.test_connection().await.expect("before expiry"));
+
+    google.expire_into("tok-2");
+
+    assert!(
+        provider.test_connection().await.expect("after expiry"),
+        "a provider built before the token expired must still answer"
+    );
+    assert_eq!(token_requests(&google.server).await, 2);
+    assert_eq!(google.rejections(), 1);
+}
+
+#[tokio::test]
+async fn a_token_inside_the_expiry_buffer_is_replaced_before_the_request() {
+    let google = ExpiringGoogle::start(3600).await;
+    let clock = Clock::movable();
+    let provider = clocked_provider(&google, &clock, service_account_config(), json!({})).await;
+    assert!(provider.test_connection().await.expect("first"));
+
+    // 301 s before expiry is still outside the 300 s buffer.
+    clock.advance(Duration::from_secs(3600 - 301));
+    google.expire_into("tok-1");
+    assert!(provider.test_connection().await.expect("still fresh"));
+    assert_eq!(token_requests(&google.server).await, 1);
+
+    // Inside the buffer the next request starts with a new token, without
+    // Google having to refuse the old one first.
+    clock.advance(Duration::from_secs(2));
+    google.expire_into("tok-2");
+    assert!(provider.test_connection().await.expect("renewed first"));
+    assert_eq!(token_requests(&google.server).await, 2);
+    assert_eq!(google.rejections(), 0);
+}
+
+#[tokio::test]
+async fn a_token_that_expires_while_a_query_runs_is_renewed_for_the_poll_and_the_results() {
+    let google = ExpiringGoogle::start(3600).await;
+    let provider = adc_provider(&google.server, service_account_config(), json!({}))
+        .await
+        .expect("provider");
+    google.expire_during_query_into("tok-2");
+
+    let result = run_query(&provider).await.expect("query survives expiry");
+
+    assert_eq!(result.status, crate::provider::QueryStatus::Success);
+    assert_eq!(token_requests(&google.server).await, 2);
+    assert_eq!(google.rejections(), 1, "one 401, one retry");
+}
+
+#[tokio::test]
+async fn a_token_that_expires_while_a_stream_runs_is_renewed_and_the_stream_finishes() {
+    let google = ExpiringGoogle::start(3600).await;
+    let provider = adc_provider(&google.server, service_account_config(), json!({}))
+        .await
+        .expect("provider");
+    google.expire_during_query_into("tok-2");
+
+    let events = run_stream(&provider).await.expect("stream survives expiry");
+
+    assert!(events > 0);
+    assert_eq!(token_requests(&google.server).await, 2);
+    assert_eq!(google.rejections(), 1);
+}
+
+#[tokio::test]
+async fn adc_token_that_expires_while_a_query_runs_is_renewed() {
+    let dir = TempDir::new();
+    let google = ExpiringGoogle::start(3600).await;
+    dir.write(
+        "application_default_credentials.json",
+        &authorized_user_json(json!({})),
+    );
+    let _env = isolated_env(&dir);
+    let provider = adc_provider(
+        &google.server,
+        adc_config(json!({"billing_project": "bill"})),
+        json!({}),
+    )
+    .await
+    .expect("provider");
+    google.expire_during_query_into("tok-2");
+
+    run_query(&provider).await.expect("query survives expiry");
+
+    assert_eq!(token_requests(&google.server).await, 2);
+    assert_eq!(google.rejections(), 1);
+}
+
+#[tokio::test]
+async fn enterprise_oauth_renews_with_its_refresh_token_when_the_token_expires_mid_query() {
+    let google = ExpiringGoogle::start_valid(3600, "given-token").await;
+    let clock = Clock::movable();
+    let provider = clocked_provider(
+        &google,
+        &clock,
+        enterprise_config(),
+        enterprise_credentials("given-token", 3600),
+    )
+    .await;
+    // The credentials' own token is used while it is good: no refresh yet.
+    assert_eq!(token_requests(&google.server).await, 0);
+    google.expire_during_query_into("tok-1");
+
+    run_query(&provider).await.expect("query survives expiry");
+
+    let refreshes: Vec<_> = google
+        .server
+        .received_requests()
+        .await
+        .expect("recording")
+        .into_iter()
+        .filter(|r| r.url.path() == "/token")
+        .map(|r| form_of(&r))
+        .collect();
+    assert_eq!(refreshes.len(), 1);
+    assert_eq!(refreshes[0]["grant_type"], "refresh_token");
+    assert!(refreshes[0]["refresh_token"].starts_with("refresh-"));
+    assert_eq!(refreshes[0]["client_id"], "client-id");
+    assert_eq!(google.rejections(), 1);
+}
+
+#[tokio::test]
+async fn enterprise_oauth_renews_before_the_given_token_runs_out() {
+    let google = ExpiringGoogle::start_valid(3600, "given-token").await;
+    let clock = Clock::movable();
+    let provider = clocked_provider(
+        &google,
+        &clock,
+        enterprise_config(),
+        enterprise_credentials("given-token", 3600),
+    )
+    .await;
+    run_query(&provider).await.expect("with the given token");
+    assert_eq!(token_requests(&google.server).await, 0);
+
+    clock.advance(Duration::from_secs(3600 - 299));
+    google.expire_into("tok-1");
+    run_query(&provider).await.expect("with a refreshed token");
+
+    assert_eq!(token_requests(&google.server).await, 1);
+    assert_eq!(google.rejections(), 0);
+}
+
+#[tokio::test]
+async fn enterprise_oauth_with_a_stale_token_is_refreshed_at_creation() {
+    let google = ExpiringGoogle::start_valid(3600, "tok-1").await;
+    let clock = Clock::movable();
+    let provider = clocked_provider(
+        &google,
+        &clock,
+        enterprise_config(),
+        enterprise_credentials("stale-token", 60),
+    )
+    .await;
+
+    run_query(&provider).await.expect("query");
+
+    assert_eq!(token_requests(&google.server).await, 1);
+    assert_eq!(google.rejections(), 0);
+}
+
+#[tokio::test]
+async fn a_supplied_token_cannot_be_renewed_so_a_401_says_so_and_nothing_is_retried() {
+    let google = ExpiringGoogle::start_valid(3600, "never-matches").await;
+    let user_context = crate::factory::UserContext {
+        oauth_data: Some(json!({"google_oauth_tokens": {"access_token": "user-token"}})),
+        user_email: "u@example.com".into(),
+        workspace_id: "ws".into(),
+    };
+    let provider = BigQueryProvider::new_with_endpoints(
+        &json!({"billing_project": "bill"}),
+        &json!({}),
+        Some(&user_context),
+        &endpoints(&google.server),
+    )
+    .await
+    .expect("provider")
+    .with_api_bases(
+        &format!("{}/bigquery/v2", google.server.uri()),
+        &format!("{}/rm/v1", google.server.uri()),
+    );
+
+    let err = run_query(&provider).await.expect_err("rejected");
+
+    assert!(
+        message(&err).contains("Sign in with Google again"),
+        "{}",
+        message(&err)
+    );
+    assert_eq!(google.bigquery_requests().await, 1, "no retry");
+    assert_eq!(token_requests(&google.server).await, 0);
+}
+
+#[tokio::test]
+async fn enterprise_oauth_without_a_refresh_token_names_what_is_missing_on_a_401() {
+    let google = ExpiringGoogle::start_valid(3600, "never-matches").await;
+    let provider = adc_provider(
+        &google.server,
+        json!({"auth_mode": "enterprise_oauth", "billing_project": "bill"}),
+        json!({"oauth_access_token": "given-token"}),
+    )
+    .await
+    .expect("provider");
+
+    let err = run_query(&provider).await.expect_err("rejected");
+
+    assert!(
+        message(&err).contains("no refresh token and OAuth client"),
+        "{}",
+        message(&err)
+    );
+    assert_eq!(google.bigquery_requests().await, 1);
+}
+
+#[tokio::test]
+async fn a_token_google_rejects_even_after_renewal_is_reported_once_per_mode() {
+    let google = ExpiringGoogle::start_valid(3600, "no-such-token").await;
+    let provider = BigQueryProvider::new_with_endpoints(
+        &service_account_config(),
+        &json!({}),
+        None,
+        &endpoints(&google.server),
+    )
+    .await
+    .expect("provider")
+    .with_api_bases(
+        &format!("{}/bigquery/v2", google.server.uri()),
+        &format!("{}/rm/v1", google.server.uri()),
+    );
+
+    let err = run_query(&provider).await.expect_err("rejected");
+
+    assert!(
+        message(&err).contains("service account's access token even after a new one"),
+        "{}",
+        message(&err)
+    );
+    assert_eq!(google.rejections(), 2, "the request and its one retry");
+    assert_eq!(token_requests(&google.server).await, 2);
+}
+
+#[tokio::test]
+async fn a_failed_service_account_renewal_names_the_exchange() {
+    let google = ExpiringGoogle::start(3600).await;
+    let provider = adc_provider(&google.server, service_account_config(), json!({}))
+        .await
+        .expect("provider");
+    google.server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "Invalid JWT Signature."
+        })))
+        .mount(&google.server)
+        .await;
+    Mock::given(path_regex_queries())
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({"error": {"message": "x"}})))
+        .mount(&google.server)
+        .await;
+
+    let err = provider.test_connection().await.expect_err("renewal fails");
+
+    assert!(
+        message(&err).contains("Service account token exchange failed: Invalid JWT Signature."),
+        "{}",
+        message(&err)
+    );
+}
+
+#[tokio::test]
+async fn a_failed_enterprise_renewal_names_the_refresh() {
+    let google = ExpiringGoogle::start_valid(3600, "given-token").await;
+    let provider = adc_provider(
+        &google.server,
+        enterprise_config(),
+        enterprise_credentials("given-token", 3600),
+    )
+    .await
+    .expect("provider");
+    google.server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "Token has been expired or revoked."
+        })))
+        .mount(&google.server)
+        .await;
+    Mock::given(path_regex_queries())
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({"error": {"message": "x"}})))
+        .mount(&google.server)
+        .await;
+
+    let err = provider.test_connection().await.expect_err("renewal fails");
+
+    let text = message(&err);
+    assert!(
+        text.contains("Could not renew the enterprise OAuth access token"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Token has been expired or revoked."),
+        "{text}"
     );
 }
