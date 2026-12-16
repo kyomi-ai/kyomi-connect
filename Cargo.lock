@@ -2810,7 +2810,7 @@ dependencies = [
 
 [[package]]
 name = "kyomi-connect"
-version = "1.4.3"
+version = "1.4.4"
 dependencies = [
  "anyhow",
  "arrow",
@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "kyomi-datasource"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "arrow",
  "arrow-flight",

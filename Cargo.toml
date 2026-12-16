@@ -80,7 +80,7 @@ tower-service = "0.3"
 
 # Internal crates
 kyomi-connect-protocol = { version = "1.4.1", path = "crates/kyomi-connect-protocol" }
-kyomi-datasource = { version = "1.7.0", path = "crates/kyomi-datasource" }
+kyomi-datasource = { version = "1.7.1", path = "crates/kyomi-datasource" }
 
 [profile.release]
 opt-level = "z"
