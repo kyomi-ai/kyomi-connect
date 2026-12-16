@@ -133,14 +133,8 @@ impl MySqlProvider {
             "Connecting to MySQL"
         );
 
-        let mut connect_options = MySqlConnectOptions::new()
-            .host(&host)
-            .port(port)
-            .database(database)
-            .username(username)
-            .password(password)
-            .charset("utf8mb4")
-            .ssl_mode(ssl_mode);
+        let mut connect_options =
+            base_connect_options(&host, port, database, username, password).ssl_mode(ssl_mode);
 
         #[cfg(feature = "ssh")]
         if let Some(tunnel) = &ssh_tunnel {
@@ -219,7 +213,7 @@ impl DatasourceProvider for MySqlProvider {
         // Execute with timeout
         let query_result = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_QUERY,
-            sqlx::query(paginated_sql).fetch_all(&self.pool),
+            sqlx::query(sqlx::AssertSqlSafe(paginated_sql.as_str())).fetch_all(&self.pool),
         )
         .await;
 
@@ -316,7 +310,7 @@ impl DatasourceProvider for MySqlProvider {
 
         let result = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_DRY_RUN,
-            sqlx::query(&explain_sql).fetch_all(&self.pool),
+            sqlx::query(sqlx::AssertSqlSafe(explain_sql.as_str())).fetch_all(&self.pool),
         )
         .await;
 
@@ -368,7 +362,7 @@ impl DatasourceProvider for MySqlProvider {
         let (tx, stream) = super::sqlx_common::make_arrow_stream_channel();
 
         tokio::spawn(async move {
-            let row_stream = sqlx::query(&paginated_sql).fetch(&pool);
+            let row_stream = sqlx::query(sqlx::AssertSqlSafe(paginated_sql)).fetch(&pool);
             super::sqlx_common::drive_sqlx_stream_arrow(
                 tx,
                 row_stream,
@@ -496,13 +490,35 @@ fn parse_mysql_ssl_mode(mode: &str) -> MySqlSslMode {
     }
 }
 
+/// Connection options shared by every MySQL connection.
+///
+/// The collation is explicit: SQLx 0.8 sent `SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci`,
+/// while 0.9 sends no COLLATE, so MySQL 8 would pick `utf8mb4_0900_ai_ci` and change
+/// comparison/sort results and clash with `utf8mb4_unicode_ci` tables.
+fn base_connect_options(
+    host: &str,
+    port: u16,
+    database: &str,
+    username: &str,
+    password: &str,
+) -> MySqlConnectOptions {
+    MySqlConnectOptions::new()
+        .host(host)
+        .port(port)
+        .database(database)
+        .username(username)
+        .password(password)
+        .charset("utf8mb4")
+        .collation("utf8mb4_unicode_ci")
+}
+
 /// Get total row count for a SELECT query.
 async fn get_total_count(pool: &MySqlPool, sql: &str) -> Option<i64> {
     let count_sql = format!("SELECT COUNT(*) FROM ({sql}) AS _count_subquery");
 
     match tokio::time::timeout(
         crate::DATASOURCE_TIMEOUT_QUERY,
-        sqlx::query_scalar::<_, i64>(&count_sql).fetch_one(pool),
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str())).fetch_one(pool),
     )
     .await
     {
@@ -637,6 +653,13 @@ fn parse_mysql_error_line(error: &sqlx::Error) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn connections_use_utf8mb4_unicode_ci() {
+        let options = super::base_connect_options("db.example.test", 3306, "db", "u", "p");
+        assert_eq!(options.get_charset(), "utf8mb4");
+        assert_eq!(options.get_collation(), Some("utf8mb4_unicode_ci"));
+    }
+
     use super::*;
 
     #[test]
