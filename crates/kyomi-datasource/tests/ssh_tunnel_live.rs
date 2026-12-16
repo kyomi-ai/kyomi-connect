@@ -13,7 +13,7 @@ fn env(name: &str) -> String {
         .unwrap_or_else(|_| panic!("{name} must be set (see ssh-tunnel-live-test.sh)"))
 }
 
-fn config(key_file: &str, host_fingerprint: String) -> SshTunnelConfig {
+fn config(key_file: &str, host_fingerprint: Option<String>) -> SshTunnelConfig {
     SshTunnelConfig {
         enabled: true,
         host: env("SSH_LIVE_HOST"),
@@ -31,7 +31,7 @@ async fn query_through_tunnel(key_file: &str) -> i32 {
     let target_host = env("SSH_LIVE_TARGET_HOST");
     let target_port: u16 = env("SSH_LIVE_TARGET_PORT").parse().expect("target port");
     let mut tunnel = SshTunnel::connect(
-        &config(key_file, env("SSH_LIVE_HOST_FINGERPRINT")),
+        &config(key_file, Some(env("SSH_LIVE_HOST_FINGERPRINT"))),
         &target_host,
         target_port,
     )
@@ -71,7 +71,7 @@ async fn rsa_key_connects_forwards_and_queries() {
 #[ignore = "needs a live sshd; run scripts/ssh-tunnel-live-test.sh"]
 async fn wrong_host_fingerprint_is_rejected() {
     let wrong = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string();
-    let err = SshTunnel::connect(&config("SSH_LIVE_KEY_ED25519", wrong), "unused", 5432)
+    let err = SshTunnel::connect(&config("SSH_LIVE_KEY_ED25519", Some(wrong)), "unused", 5432)
         .await
         .err()
         .expect("a wrong pinned fingerprint must be rejected");
@@ -89,7 +89,7 @@ async fn key_the_server_does_not_know_is_rejected() {
     let err = SshTunnel::connect(
         &config(
             "SSH_LIVE_KEY_UNAUTHORISED",
-            env("SSH_LIVE_HOST_FINGERPRINT"),
+            Some(env("SSH_LIVE_HOST_FINGERPRINT")),
         ),
         "unused",
         5432,
@@ -114,11 +114,20 @@ async fn fetched_host_key_is_the_servers_and_connects_when_confirmed() {
     assert_eq!(info.fingerprint, env("SSH_LIVE_HOST_FINGERPRINT"));
     assert_eq!(info.key_type, "ssh-ed25519");
     let mut tunnel = SshTunnel::connect(
-        &config("SSH_LIVE_KEY_ED25519", info.fingerprint),
+        &config("SSH_LIVE_KEY_ED25519", Some(info.fingerprint)),
         "unused",
         5432,
     )
     .await
     .expect("the confirmed fingerprint must connect");
+    tunnel.close().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live sshd; run scripts/ssh-tunnel-live-test.sh"]
+async fn unpinned_tunnel_still_connects() {
+    let mut tunnel = SshTunnel::connect(&config("SSH_LIVE_KEY_ED25519", None), "unused", 5432)
+        .await
+        .expect("a tunnel saved before pinning was required keeps connecting");
     tunnel.close().await;
 }

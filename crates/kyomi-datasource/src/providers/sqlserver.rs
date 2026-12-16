@@ -29,7 +29,7 @@
 //! | `ssh_username` | string | — | SSH username |
 //! | `ssh_private_key` | string | — | PEM-encoded SSH private key |
 //! | `ssh_passphrase` | string | — | Passphrase for an encrypted `ssh_private_key` |
-//! | `ssh_host_fingerprint` | string | — | Pinned bastion host key fingerprint (`SHA256:...`); required when SSH is enabled |
+//! | `ssh_host_fingerprint` | string | — | Pinned bastion host key fingerprint (`SHA256:...`); new tunnels must set it, older unpinned ones still connect with a warning |
 //!
 //! ## Credentials
 //!

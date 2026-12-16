@@ -22,12 +22,14 @@
 //!
 //! * **Encrypted private keys**: set `ssh_passphrase` in `connection_config` if
 //!   `ssh_private_key` is passphrase-protected.
-//! * **Host key verification**: a pinned host key is mandatory. Set
-//!   `ssh_host_fingerprint` to the bastion's `SHA256:...` fingerprint (as
-//!   printed by `ssh-keygen -lf`). A config without one is refused, and the
-//!   tunnel refuses to connect if the presented host key doesn't match.
+//! * **Host key verification**: set `ssh_host_fingerprint` to the bastion's
+//!   `SHA256:...` fingerprint (as printed by `ssh-keygen -lf`). The tunnel then
+//!   refuses to connect if the presented host key doesn't match.
 //!   [`fetch_host_key`] reads the fingerprint a bastion presents, so a user can
-//!   confirm it and save it (trust on first use, made explicit).
+//!   confirm it and save it (trust on first use, made explicit). A config saved
+//!   today must carry one ([`require_pinned_fingerprint`]); a tunnel saved
+//!   before that, with none, still connects, accepting any host key with a
+//!   warning, until its host key is confirmed ([`SshTunnelConfig::is_pinned`]).
 
 use std::net::SocketAddr;
 #[cfg(unix)]
@@ -51,11 +53,10 @@ use kyomi_connect_protocol::Error;
 #[cfg(unix)]
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 
-/// Error text for an SSH tunnel with no pinned host key. Kyomi shows it as is,
-/// and the datasource settings offer the confirm step it names.
-pub const HOST_KEY_UNCONFIRMED: &str = "SSH host key not confirmed: this tunnel has no pinned \
-     host key, so it will not connect. Open the datasource settings, fetch the server's host \
-     key and confirm its fingerprint.";
+/// Error text for saving an SSH tunnel with no pinned host key. Kyomi shows it
+/// as is, and the datasource form offers the confirm step it names.
+pub const HOST_KEY_UNCONFIRMED: &str = "SSH host key not confirmed: fetch the server's host \
+     key and confirm its fingerprint before saving this SSH tunnel.";
 
 /// Default SSH port.
 const DEFAULT_SSH_PORT: u16 = 22;
@@ -122,7 +123,10 @@ impl SshTunnel {
         // Connect to the SSH server
         let presented = PresentedHostKey::default();
         let handler = TunnelClientHandler {
-            policy: HostKeyPolicy::Pinned(cfg.host_fingerprint.clone()),
+            policy: match &cfg.host_fingerprint {
+                Some(expected) => HostKeyPolicy::Pinned(expected.clone()),
+                None => HostKeyPolicy::Unpinned,
+            },
             presented: presented.clone(),
         };
 
@@ -134,9 +138,11 @@ impl SshTunnel {
             crate::DATASOURCE_TIMEOUT_CONNECT,
         )
         .await?
-        .map_err(|e| match presented.info() {
-            Some(actual) if !fingerprint_matches(&cfg.host_fingerprint, &actual.fingerprint) => {
-                host_key_changed_error(&addr, &cfg.host_fingerprint, &actual)
+        .map_err(|e| match (&cfg.host_fingerprint, presented.info()) {
+            (Some(expected), Some(actual))
+                if !fingerprint_matches(expected, &actual.fingerprint) =>
+            {
+                host_key_changed_error(&addr, expected, &actual)
             }
             _ => Error::Internal(format!("SSH connection to {addr} failed: {e}")),
         })?;
@@ -585,6 +591,9 @@ impl SshTunnel {
 
 /// What the client does with the host key the server presents.
 enum HostKeyPolicy {
+    /// No pinned key: a tunnel saved before pinning was required. Accepts any
+    /// key, with a warning, until the user confirms one.
+    Unpinned,
     /// Accept only the key with this `SHA256:...` fingerprint.
     Pinned(String),
     /// Record the presented key and refuse the connection. Used to read a
@@ -647,6 +656,14 @@ impl russh::client::Handler for TunnelClientHandler {
 
         match &self.policy {
             HostKeyPolicy::Capture => Ok(false),
+            HostKeyPolicy::Unpinned => {
+                tracing::warn!(
+                    fingerprint = %actual,
+                    "Accepting SSH host key without verification (no ssh_host_fingerprint \
+                     configured); confirm the host key in the datasource settings"
+                );
+                Ok(true)
+            }
             HostKeyPolicy::Pinned(expected) => {
                 if fingerprint_matches(expected, &actual) {
                     tracing::info!(fingerprint = %actual, "SSH host key fingerprint verified");
@@ -882,28 +899,37 @@ fn create_socket_directory(
 // ---------------------------------------------------------------------------
 
 /// The pinned host-key fingerprint (`ssh_host_fingerprint`) in a datasource's
-/// `connection_config`. A tunnel cannot connect without one, so callers that
-/// save a config use this to refuse an SSH tunnel with no confirmed host key.
+/// `connection_config`, or `None` if there is none (absent or blank).
 ///
 /// # Errors
 ///
-/// Returns [`HOST_KEY_UNCONFIRMED`] if it is missing or blank, and a
-/// different error if it is not a `SHA256:...` fingerprint.
-pub fn pinned_fingerprint(config: &serde_json::Value) -> kyomi_connect_protocol::Result<String> {
+/// Returns an error if one is set but is not a `SHA256:...` fingerprint.
+pub fn pinned_fingerprint(
+    config: &serde_json::Value,
+) -> kyomi_connect_protocol::Result<Option<String>> {
     match config
         .get("ssh_host_fingerprint")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(f) if f.starts_with("SHA256:") => Ok(f.to_string()),
+        Some(f) if f.starts_with("SHA256:") => Ok(Some(f.to_string())),
         Some(_) => Err(Error::Provider(
             "ssh_host_fingerprint must be a SHA256 fingerprint (SHA256:...), as printed by \
              `ssh-keygen -lf`"
                 .into(),
         )),
-        None => Err(Error::Provider(HOST_KEY_UNCONFIRMED.into())),
+        None => Ok(None),
     }
+}
+
+/// Like [`pinned_fingerprint`], but a config with no fingerprint is an error
+/// ([`HOST_KEY_UNCONFIRMED`]). A save path uses it for a new tunnel, so no
+/// tunnel is saved without a confirmed host key.
+pub fn require_pinned_fingerprint(
+    config: &serde_json::Value,
+) -> kyomi_connect_protocol::Result<String> {
+    pinned_fingerprint(config)?.ok_or_else(|| Error::Provider(HOST_KEY_UNCONFIRMED.into()))
 }
 
 /// Configuration for SSH tunnel extracted from a datasource's `connection_config`.
@@ -923,17 +949,26 @@ pub struct SshTunnelConfig {
     /// `None` if the key is unencrypted or no passphrase was configured.
     pub passphrase: Option<String>,
     /// Pinned SSH host-key fingerprint, in standard OpenSSH `SHA256:...`
-    /// format (as printed by `ssh-keygen -lf`). Mandatory: the tunnel refuses
-    /// to connect if the bastion's host key doesn't match.
-    pub host_fingerprint: String,
+    /// format (as printed by `ssh-keygen -lf`). When set, the tunnel refuses to
+    /// connect if the bastion's host key doesn't match. `None` is a tunnel
+    /// saved before pinning was required: it accepts any host key with a
+    /// warning until the host key is confirmed (see [`Self::is_pinned`]).
+    pub host_fingerprint: Option<String>,
 }
 
 impl SshTunnelConfig {
+    /// Whether the bastion's host key is pinned. An unpinned tunnel still
+    /// connects, but accepts whatever key is presented, so Kyomi asks the user
+    /// to confirm one.
+    pub fn is_pinned(&self) -> bool {
+        self.host_fingerprint.is_some()
+    }
+
     /// Extract SSH tunnel configuration from a datasource's `connection_config` JSON.
     ///
     /// Returns `None` if SSH is not enabled (i.e., `ssh_enabled` is false or absent).
     /// Returns `Some(Err(...))` if SSH is enabled but configuration is
-    /// incomplete, including a missing or malformed `ssh_host_fingerprint`.
+    /// incomplete, including a malformed `ssh_host_fingerprint`.
     pub fn from_connection_config(
         config: &serde_json::Value,
     ) -> Option<kyomi_connect_protocol::Result<Self>> {
@@ -1056,39 +1091,39 @@ mod tests {
     // -- ssh_host_fingerprint parsing ------------------------------------
 
     #[test]
-    fn host_fingerprint_absent_is_refused() {
-        let mut config = base_config();
-        config
-            .as_object_mut()
-            .unwrap()
-            .remove("ssh_host_fingerprint");
-        let err = SshTunnelConfig::from_connection_config(&config)
-            .expect("ssh enabled")
-            .expect_err("a tunnel without a pinned host key must be refused");
-        assert_eq!(err.to_string(), HOST_KEY_UNCONFIRMED);
-    }
-
-    #[test]
-    fn host_fingerprint_empty_or_blank_is_refused() {
-        for blank in ["", "  \n"] {
+    fn host_fingerprint_absent_or_blank_is_unpinned() {
+        for blank in [None, Some(""), Some("  \n")] {
             let mut config = base_config();
-            config["ssh_host_fingerprint"] = serde_json::json!(blank);
-            let err = SshTunnelConfig::from_connection_config(&config)
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("ssh_host_fingerprint");
+            if let Some(blank) = blank {
+                config["ssh_host_fingerprint"] = serde_json::json!(blank);
+            }
+            let cfg = SshTunnelConfig::from_connection_config(&config)
                 .expect("ssh enabled")
-                .expect_err("a blank fingerprint must be refused");
-            assert_eq!(err.to_string(), HOST_KEY_UNCONFIRMED);
+                .expect("an unpinned tunnel is still a valid config");
+            assert_eq!(cfg.host_fingerprint, None);
+            assert!(!cfg.is_pinned());
         }
     }
 
     #[test]
-    fn pinned_fingerprint_is_the_one_check_a_saved_config_must_pass() {
+    fn a_saved_config_must_carry_a_fingerprint() {
         let mut config = serde_json::json!({});
+        assert_eq!(pinned_fingerprint(&config).unwrap(), None);
         assert_eq!(
-            pinned_fingerprint(&config).unwrap_err().to_string(),
+            require_pinned_fingerprint(&config).unwrap_err().to_string(),
+            HOST_KEY_UNCONFIRMED
+        );
+        config["ssh_host_fingerprint"] = serde_json::json!("  ");
+        assert_eq!(
+            require_pinned_fingerprint(&config).unwrap_err().to_string(),
             HOST_KEY_UNCONFIRMED
         );
         config["ssh_host_fingerprint"] = serde_json::json!(" SHA256:abc\n");
-        assert_eq!(pinned_fingerprint(&config).unwrap(), "SHA256:abc");
+        assert_eq!(require_pinned_fingerprint(&config).unwrap(), "SHA256:abc");
     }
 
     #[test]
@@ -1111,7 +1146,7 @@ mod tests {
             .expect("valid config");
         assert_eq!(
             cfg.host_fingerprint,
-            "SHA256:ldyiXa1JQakitNU5tErauu8DvWQ1dZ7aXu+rm7KQuog"
+            Some("SHA256:ldyiXa1JQakitNU5tErauu8DvWQ1dZ7aXu+rm7KQuog".to_string())
         );
     }
 
@@ -1876,7 +1911,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         port: u16,
         private_key: &str,
         passphrase: Option<&str>,
-        host_fingerprint: String,
+        host_fingerprint: Option<String>,
     ) -> SshTunnelConfig {
         SshTunnelConfig {
             enabled: true,
@@ -1896,7 +1931,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
     ) -> (SshTunnel, tokio::task::JoinHandle<()>) {
         let key = SshTunnel::parse_private_key(private_key, passphrase).unwrap();
         let (port, fingerprint, server) = start_test_bastion(target, key, false).await;
-        let config = tunnel_config(port, private_key, passphrase, fingerprint);
+        let config = tunnel_config(port, private_key, passphrase, Some(fingerprint));
         let tunnel = SshTunnel::connect(&config, "db.example.test", 5432)
             .await
             .unwrap();
@@ -1910,7 +1945,12 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             start_test_bastion("127.0.0.1:9".parse().unwrap(), key, false).await;
         let wrong = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string();
         assert_ne!(wrong, fingerprint);
-        let config = tunnel_config(port, ENCRYPTED_ED25519_KEY, Some("hunter42"), wrong.clone());
+        let config = tunnel_config(
+            port,
+            ENCRYPTED_ED25519_KEY,
+            Some("hunter42"),
+            Some(wrong.clone()),
+        );
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             SshTunnel::connect(&config, "db.example.test", 5432),
@@ -1926,6 +1966,19 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
                 && message.contains(&format!("presented {fingerprint} (ssh-ed25519)")),
             "got: {message}"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unpinned_tunnel_still_connects() {
+        let key = SshTunnel::parse_private_key(ENCRYPTED_ED25519_KEY, Some("hunter42")).unwrap();
+        let (port, _, server) =
+            start_test_bastion("127.0.0.1:9".parse().unwrap(), key, false).await;
+        let config = tunnel_config(port, ENCRYPTED_ED25519_KEY, Some("hunter42"), None);
+        assert!(!config.is_pinned());
+        SshTunnel::connect(&config, "db.example.test", 5432)
+            .await
+            .expect("a tunnel saved before pinning was required keeps connecting");
         server.abort();
     }
 
@@ -1958,7 +2011,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             port,
             ENCRYPTED_ED25519_KEY,
             Some("hunter42"),
-            info.fingerprint,
+            Some(info.fingerprint),
         );
         SshTunnel::connect(&config, "db.example.test", 5432)
             .await
@@ -2034,7 +2087,11 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             .fingerprint(russh::keys::HashAlg::Sha256)
             .to_string();
         let offered = PublicKeyOrCertificate::from(cert);
-        for policy in [HostKeyPolicy::Capture, HostKeyPolicy::Pinned(fingerprint)] {
+        for policy in [
+            HostKeyPolicy::Capture,
+            HostKeyPolicy::Unpinned,
+            HostKeyPolicy::Pinned(fingerprint),
+        ] {
             let mut handler = TunnelClientHandler {
                 policy,
                 presented: PresentedHostKey::default(),
