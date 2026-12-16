@@ -54,6 +54,9 @@ pub mod synapse;
 #[cfg(feature = "bigquery")]
 pub mod bigquery;
 
+#[cfg(feature = "bigquery")]
+pub mod google_adc;
+
 #[cfg(feature = "flaredb")]
 pub mod flaredb;
 

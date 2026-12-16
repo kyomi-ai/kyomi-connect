@@ -134,7 +134,7 @@ pub async fn ensure_valid_oauth_credentials(
 // ---------------------------------------------------------------------------
 
 /// Buffer in seconds before actual expiry when we consider the token expired.
-const TOKEN_EXPIRY_BUFFER_SECS: i64 = 300;
+pub(crate) const TOKEN_EXPIRY_BUFFER_SECS: i64 = 300;
 
 /// Check whether the OAuth access token in `credentials` has expired (or will
 /// expire within `buffer_secs` seconds).

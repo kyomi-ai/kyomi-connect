@@ -1114,13 +1114,10 @@ mod tests {
             "region": "us-east-1",
             "db_user": "admin",
         });
-        // Clear environment variables for this test
-        // SAFETY: This is only called in tests which are run serially for
-        // environment-dependent tests.
-        unsafe {
-            std::env::remove_var("AWS_ACCESS_KEY_ID");
-            std::env::remove_var("AWS_SECRET_ACCESS_KEY");
-        }
+        // Clear the AWS variables for this test, under the crate-wide guard.
+        let _env = crate::test_env::EnvVarGuard::acquire()
+            .remove("AWS_ACCESS_KEY_ID")
+            .remove("AWS_SECRET_ACCESS_KEY");
         let result = resolve_iam_credentials(&creds, "dev").await;
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();

@@ -1,7 +1,7 @@
 //! BigQuery datasource provider using the REST API.
 //!
 //! Implements query execution for Google BigQuery using the BigQuery REST API
-//! v2 (`bigquery.googleapis.com/bigquery/v2`). Supports three authentication
+//! v2 (`bigquery.googleapis.com/bigquery/v2`). Supports four authentication
 //! modes.
 //!
 //! ## Auth Modes
@@ -11,13 +11,15 @@
 //! | `kyomi_oauth` | Kyomi's own Google OAuth — access token from `UserContext.oauth_data` |
 //! | `enterprise_oauth` | Per-datasource enterprise OAuth — token from `credentials["oauth_access_token"]` |
 //! | `service_account` | GCP service account key — JWT signed and exchanged for access token |
+//! | `adc` | Google Application Default Credentials of the machine running Kyomi (see [`super::google_adc`]) |
 //!
 //! ## Connection Config
 //!
 //! | Field | Type | Default | Description |
 //! |-------|------|---------|-------------|
-//! | `auth_mode` | string | `"kyomi_oauth"` | Authentication method |
-//! | `default_billing_project` | string | — | Billing project for queries |
+//! | `auth_mode` | string | `"kyomi_oauth"` | Authentication method (exactly `"adc"` selects Application Default Credentials; `"ADC"` or `" adc"` is an unknown mode) |
+//! | `billing_project` | string | — | Billing project for queries (every mode, including `adc`) |
+//! | `default_billing_project` | string | — | Legacy name for `billing_project` |
 //! | `service_account_json` | string | — | Service account key JSON (for `service_account` mode) |
 //! | `maximum_bytes_billed` | string | — | Optional byte limit for queries |
 //! | `oauth_client_id` | string | — | OAuth client ID (for `enterprise_oauth` mode) |
@@ -36,6 +38,9 @@ use std::time::Instant;
 use regex::Regex;
 use serde_json::Value;
 
+use super::google_adc::{
+    self, AdcEndpoints, GoogleAccessToken, GrantError, JWT_BEARER_GRANT, post_token_form,
+};
 use crate::factory::UserContext;
 use crate::provider::{ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus};
 use crate::type_mapping::map_bigquery_type;
@@ -48,10 +53,19 @@ const BIGQUERY_API_BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
 const GCP_RESOURCE_MANAGER_URL: &str = "https://cloudresourcemanager.googleapis.com/v1";
 
 /// Google OAuth2 token endpoint for service account JWT exchange.
-const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+///
+/// Every token exchange posts here. A key file's own `token_uri` is never read.
+pub(crate) const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
-/// Scopes requested for BigQuery service account access.
-const SERVICE_ACCOUNT_SCOPES: &str = "https://www.googleapis.com/auth/bigquery.readonly https://www.googleapis.com/auth/cloudplatformprojects.readonly";
+/// Read-only scopes requested for service-account tokens (the `service_account`
+/// mode and ADC service-account files) and impersonated targets. A gcloud
+/// `authorized_user` login is used as-is and cannot be narrowed to these. Rendered per endpoint: space-separated in the JWT claim
+/// and the refresh form, a JSON array for IAM Credentials, comma-separated for
+/// the metadata server.
+pub(crate) const BIGQUERY_SCOPES: &[&str] = &[
+    "https://www.googleapis.com/auth/bigquery.readonly",
+    "https://www.googleapis.com/auth/cloudplatformprojects.readonly",
+];
 
 /// Resolve billing project with consistent precedence:
 /// 1. `connection_config["billing_project"]` (workspace-level)
@@ -86,8 +100,12 @@ pub fn resolve_billing_project(
 pub struct BigQueryProvider {
     /// HTTP client for making requests.
     client: reqwest::Client,
-    /// Resolved OAuth2 access token for API calls.
-    access_token: String,
+    /// Resolved access token, quota project and, for `adc`, the cache entry.
+    auth: RequestAuth,
+    /// BigQuery REST API base (Google's, unless a test points it elsewhere).
+    api_base: String,
+    /// Resource Manager API base (Google's, unless a test points it elsewhere).
+    resource_manager_base: String,
     /// GCP project to bill queries against.
     billing_project: String,
     /// Optional maximum bytes billed per query.
@@ -99,9 +117,56 @@ impl std::fmt::Debug for BigQueryProvider {
         f.debug_struct("BigQueryProvider")
             .field("billing_project", &self.billing_project)
             .field("maximum_bytes_billed", &self.maximum_bytes_billed)
-            .field("access_token", &"[REDACTED]")
+            .field("auth", &self.auth)
             .finish()
     }
+}
+
+/// What a request needs to be authorized and what a Google error means for the
+/// credential. Cloned into the Arrow stream task.
+#[derive(Clone, Debug)]
+struct RequestAuth {
+    access: GoogleAccessToken,
+}
+
+impl RequestAuth {
+    fn authorize(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        self.access.authorize(req)
+    }
+
+    /// The error for a response whose body was not JSON: an `adc` 401 is still
+    /// the expired-login error (and evicts), anything else is `fallback`.
+    fn parse_failure(&self, status: reqwest::StatusCode, fallback: Error) -> Error {
+        self.adc_error(status, &Value::Null).unwrap_or(fallback)
+    }
+
+    /// For an `adc` provider, the specific error for a response that says the
+    /// credential or its quota project is the problem; `None` otherwise.
+    ///
+    /// - 401: Google rejected the token; its cache entry is evicted.
+    /// - 403 `USER_PROJECT_DENIED`: the quota project is not usable.
+    fn adc_error(&self, status: reqwest::StatusCode, body: &Value) -> Option<Error> {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return self.access.evict_rejected();
+        }
+        if status == reqwest::StatusCode::FORBIDDEN && is_user_project_denied(body) {
+            let project = self.access.quota_project.as_deref()?;
+            return Some(google_adc::quota_project_denied_error(project));
+        }
+        None
+    }
+}
+
+/// True when a Google error body carries the `USER_PROJECT_DENIED` reason.
+fn is_user_project_denied(body: &Value) -> bool {
+    let error = &body["error"];
+    let in_errors = error["errors"]
+        .as_array()
+        .is_some_and(|errs| errs.iter().any(|e| e["reason"] == "USER_PROJECT_DENIED"));
+    let in_details = error["details"]
+        .as_array()
+        .is_some_and(|ds| ds.iter().any(|d| d["reason"] == "USER_PROJECT_DENIED"));
+    in_errors || in_details
 }
 
 impl BigQueryProvider {
@@ -124,6 +189,23 @@ impl BigQueryProvider {
         credentials: &Value,
         user_context: Option<&UserContext>,
     ) -> kyomi_connect_protocol::Result<Self> {
+        Self::new_with_endpoints(
+            connection_config,
+            credentials,
+            user_context,
+            &AdcEndpoints::google(),
+        )
+        .await
+    }
+
+    /// [`Self::new`] with the ADC token endpoints given, so tests can point
+    /// them at a mock server. Production always passes Google's.
+    pub(crate) async fn new_with_endpoints(
+        connection_config: &Value,
+        credentials: &Value,
+        user_context: Option<&UserContext>,
+        endpoints: &AdcEndpoints,
+    ) -> kyomi_connect_protocol::Result<Self> {
         let auth_mode = connection_config
             .get("auth_mode")
             .and_then(|v| v.as_str())
@@ -136,11 +218,11 @@ impl BigQueryProvider {
 
         let client = crate::http_client()?;
 
-        let (access_token, sa_project_id) = match auth_mode {
+        let (access, sa_project_id) = match auth_mode {
             "kyomi_oauth" => {
                 let token = resolve_kyomi_oauth_token(user_context)?;
                 tracing::info!("BigQuery: Using Kyomi OAuth token");
-                (token, None)
+                (GoogleAccessToken::without_quota_project(token), None)
             }
             "enterprise_oauth" => {
                 let token = credentials
@@ -155,13 +237,21 @@ impl BigQueryProvider {
                     })?
                     .to_string();
                 tracing::info!("BigQuery: Using enterprise OAuth token");
-                (token, None)
+                (GoogleAccessToken::without_quota_project(token), None)
             }
             "service_account" => {
                 let (token, project_id) =
                     exchange_service_account_jwt(&client, connection_config).await?;
                 tracing::info!("BigQuery: Using service account JWT");
-                (token, Some(project_id))
+                (
+                    GoogleAccessToken::without_quota_project(token),
+                    Some(project_id),
+                )
+            }
+            "adc" => {
+                let resolved = google_adc::resolve(&client, endpoints).await?;
+                tracing::info!("BigQuery: Using Application Default Credentials");
+                (resolved.access, resolved.credential_project)
             }
             other => {
                 return Err(Error::Provider(format!(
@@ -187,10 +277,20 @@ impl BigQueryProvider {
 
         Ok(Self {
             client,
-            access_token,
+            auth: RequestAuth { access },
+            api_base: BIGQUERY_API_BASE.to_string(),
+            resource_manager_base: GCP_RESOURCE_MANAGER_URL.to_string(),
             billing_project,
             maximum_bytes_billed,
         })
+    }
+
+    /// Point the BigQuery and Resource Manager calls at test servers.
+    #[cfg(test)]
+    pub(crate) fn with_api_bases(mut self, api_base: &str, resource_manager_base: &str) -> Self {
+        self.api_base = api_base.to_string();
+        self.resource_manager_base = resource_manager_base.to_string();
+        self
     }
 
     /// List all active GCP projects accessible by the authenticated user.
@@ -205,15 +305,17 @@ impl BigQueryProvider {
         let mut page_token: Option<String> = None;
 
         loop {
-            let mut url =
-                format!("{GCP_RESOURCE_MANAGER_URL}/projects?filter=lifecycleState:ACTIVE");
+            let mut url = format!(
+                "{}/projects?filter=lifecycleState:ACTIVE",
+                self.resource_manager_base
+            );
             if let Some(ref token) = page_token {
                 url.push_str(&format!("&pageToken={token}"));
             }
 
             let response = tokio::time::timeout(
                 crate::DATASOURCE_TIMEOUT_CONNECT,
-                self.client.get(&url).bearer_auth(&self.access_token).send(),
+                self.auth.authorize(self.client.get(&url)).send(),
             )
             .await
             .map_err(|_| Error::Internal("GCP Resource Manager API request timed out".into()))?
@@ -223,9 +325,15 @@ impl BigQueryProvider {
 
             let status_code = response.status();
             let body: Value = response.json().await.map_err(|e| {
-                Error::Internal(format!("Failed to parse Resource Manager response: {e}"))
+                self.auth.parse_failure(
+                    status_code,
+                    Error::Internal(format!("Failed to parse Resource Manager response: {e}")),
+                )
             })?;
 
+            if let Some(e) = self.auth.adc_error(status_code, &body) {
+                return Err(e);
+            }
             if status_code.is_client_error() || status_code.is_server_error() {
                 let msg = body
                     .get("error")
@@ -297,8 +405,8 @@ impl BigQueryProvider {
         }
 
         let url = format!(
-            "{BIGQUERY_API_BASE}/projects/{}/queries",
-            self.billing_project
+            "{}/projects/{}/queries",
+            self.api_base, self.billing_project
         );
 
         let response = tokio::time::timeout(
@@ -307,9 +415,8 @@ impl BigQueryProvider {
             } else {
                 crate::DATASOURCE_TIMEOUT_QUERY
             },
-            self.client
-                .post(&url)
-                .bearer_auth(&self.access_token)
+            self.auth
+                .authorize(self.client.post(&url))
                 .header("Content-Type", "application/json")
                 .json(&body)
                 .send(),
@@ -324,11 +431,16 @@ impl BigQueryProvider {
         .map_err(|e| Error::Internal(format!("BigQuery HTTP request failed: {e}")))?;
 
         let status_code = response.status();
-        let response_body: Value = response
-            .json()
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to parse BigQuery response: {e}")))?;
+        let response_body: Value = response.json().await.map_err(|e| {
+            self.auth.parse_failure(
+                status_code,
+                Error::Internal(format!("Failed to parse BigQuery response: {e}")),
+            )
+        })?;
 
+        if let Some(e) = self.auth.adc_error(status_code, &response_body) {
+            return Err(e);
+        }
         if status_code.is_client_error() || status_code.is_server_error() {
             let msg = extract_bigquery_error(&response_body);
             return Err(Error::Internal(msg));
@@ -422,24 +534,31 @@ impl BigQueryProvider {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
             let mut url = format!(
-                "{BIGQUERY_API_BASE}/projects/{}/jobs/{job_id}",
-                self.billing_project
+                "{}/projects/{}/jobs/{job_id}",
+                self.api_base, self.billing_project
             );
             if !location.is_empty() {
                 url.push_str(&format!("?location={location}"));
             }
 
             let response = self
-                .client
-                .get(&url)
-                .bearer_auth(&self.access_token)
+                .auth
+                .authorize(self.client.get(&url))
                 .send()
                 .await
                 .map_err(|e| Error::Internal(format!("BigQuery poll failed: {e}")))?;
 
+            let status_code = response.status();
             let body: Value = response.json().await.map_err(|e| {
-                Error::Internal(format!("Failed to parse BigQuery poll response: {e}"))
+                self.auth.parse_failure(
+                    status_code,
+                    Error::Internal(format!("Failed to parse BigQuery poll response: {e}")),
+                )
             })?;
+
+            if let Some(e) = self.auth.adc_error(status_code, &body) {
+                return Err(e);
+            }
 
             let state = body
                 .get("status")
@@ -474,26 +593,31 @@ impl BigQueryProvider {
         let effective_offset = offset.unwrap_or(0);
 
         let mut url = format!(
-            "{BIGQUERY_API_BASE}/projects/{}/queries/{job_id}?maxResults={effective_limit}&startIndex={effective_offset}",
-            self.billing_project
+            "{}/projects/{}/queries/{job_id}?maxResults={effective_limit}&startIndex={effective_offset}",
+            self.api_base, self.billing_project
         );
         if !location.is_empty() {
             url.push_str(&format!("&location={location}"));
         }
 
         let response = self
-            .client
-            .get(&url)
-            .bearer_auth(&self.access_token)
+            .auth
+            .authorize(self.client.get(&url))
             .send()
             .await
             .map_err(|e| Error::Internal(format!("BigQuery get results failed: {e}")))?;
 
         let status_code = response.status();
         let mut results_body: Value = response.json().await.map_err(|e| {
-            Error::Internal(format!("Failed to parse BigQuery results response: {e}"))
+            self.auth.parse_failure(
+                status_code,
+                Error::Internal(format!("Failed to parse BigQuery results response: {e}")),
+            )
         })?;
 
+        if let Some(e) = self.auth.adc_error(status_code, &results_body) {
+            return Err(e);
+        }
         if status_code.is_client_error() || status_code.is_server_error() {
             let msg = extract_bigquery_error(&results_body);
             return Err(Error::Internal(msg));
@@ -512,8 +636,8 @@ impl BigQueryProvider {
 impl DatasourceProvider for BigQueryProvider {
     async fn test_connection(&self) -> kyomi_connect_protocol::Result<bool> {
         let url = format!(
-            "{BIGQUERY_API_BASE}/projects/{}/queries",
-            self.billing_project
+            "{}/projects/{}/queries",
+            self.api_base, self.billing_project
         );
 
         let body = serde_json::json!({
@@ -524,9 +648,8 @@ impl DatasourceProvider for BigQueryProvider {
 
         let response = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_CONNECT,
-            self.client
-                .post(&url)
-                .bearer_auth(&self.access_token)
+            self.auth
+                .authorize(self.client.post(&url))
                 .header("Content-Type", "application/json")
                 .json(&body)
                 .send(),
@@ -542,11 +665,17 @@ impl DatasourceProvider for BigQueryProvider {
 
         let status_code = response.status();
         let response_body: Value = response.json().await.map_err(|e| {
-            Error::Internal(format!(
-                "Failed to parse BigQuery test connection response: {e}"
-            ))
+            self.auth.parse_failure(
+                status_code,
+                Error::Internal(format!(
+                    "Failed to parse BigQuery test connection response: {e}"
+                )),
+            )
         })?;
 
+        if let Some(e) = self.auth.adc_error(status_code, &response_body) {
+            return Err(e);
+        }
         if status_code.is_client_error() || status_code.is_server_error() {
             let msg = extract_bigquery_error(&response_body);
             return Err(Error::Internal(format!(
@@ -762,7 +891,8 @@ impl DatasourceProvider for BigQueryProvider {
 
         // Clone the fields needed by the spawned task — &self cannot cross spawn.
         let client = self.client.clone();
-        let access_token = self.access_token.clone();
+        let auth = self.auth.clone();
+        let api_base = self.api_base.clone();
         let billing_project = self.billing_project.clone();
         let sql = sql.to_string();
 
@@ -781,13 +911,11 @@ impl DatasourceProvider for BigQueryProvider {
                     "useLegacySql": false,
                 });
 
-                let url = format!("{BIGQUERY_API_BASE}/projects/{billing_project}/queries");
+                let url = format!("{api_base}/projects/{billing_project}/queries");
 
                 let resp = match tokio::time::timeout(
                     crate::DATASOURCE_TIMEOUT_QUERY,
-                    client
-                        .post(&url)
-                        .bearer_auth(&access_token)
+                    auth.authorize(client.post(&url))
                         .header("Content-Type", "application/json")
                         .json(&body)
                         .send(),
@@ -819,14 +947,21 @@ impl DatasourceProvider for BigQueryProvider {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = tx
-                            .send(Err(Error::Internal(format!(
-                                "Failed to parse BigQuery submit response: {e}"
-                            ))))
+                            .send(Err(auth.parse_failure(
+                                status_code,
+                                Error::Internal(format!(
+                                    "Failed to parse BigQuery submit response: {e}"
+                                )),
+                            )))
                             .await;
                         return;
                     }
                 };
 
+                if let Some(e) = auth.adc_error(status_code, &response_body) {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
                 if status_code.is_client_error() || status_code.is_server_error() {
                     let msg = extract_bigquery_error(&response_body);
                     let _ = tx.send(Err(Error::Internal(msg))).await;
@@ -892,17 +1027,12 @@ impl DatasourceProvider for BigQueryProvider {
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
                         let mut poll_url =
-                            format!("{BIGQUERY_API_BASE}/projects/{billing_project}/jobs/{job_id}");
+                            format!("{api_base}/projects/{billing_project}/jobs/{job_id}");
                         if !location.is_empty() {
                             poll_url.push_str(&format!("?location={location}"));
                         }
 
-                        let poll_resp = match client
-                            .get(&poll_url)
-                            .bearer_auth(&access_token)
-                            .send()
-                            .await
-                        {
+                        let poll_resp = match auth.authorize(client.get(&poll_url)).send().await {
                             Ok(r) => r,
                             Err(e) => {
                                 let _ = tx
@@ -914,17 +1044,26 @@ impl DatasourceProvider for BigQueryProvider {
                             }
                         };
 
+                        let poll_status = poll_resp.status();
                         let poll_body: serde_json::Value = match poll_resp.json().await {
                             Ok(v) => v,
                             Err(e) => {
                                 let _ = tx
-                                    .send(Err(Error::Internal(format!(
-                                        "Failed to parse BigQuery poll response: {e}"
-                                    ))))
+                                    .send(Err(auth.parse_failure(
+                                        poll_status,
+                                        Error::Internal(format!(
+                                            "Failed to parse BigQuery poll response: {e}"
+                                        )),
+                                    )))
                                     .await;
                                 return;
                             }
                         };
+
+                        if let Some(e) = auth.adc_error(poll_status, &poll_body) {
+                            let _ = tx.send(Err(e)).await;
+                            return;
+                        }
 
                         let state = poll_body
                             .get("status")
@@ -974,13 +1113,13 @@ impl DatasourceProvider for BigQueryProvider {
 
             loop {
                 let mut url = format!(
-                    "{BIGQUERY_API_BASE}/projects/{billing_project}/queries/{job_id}?maxResults={page_size}&startIndex={offset}",
+                    "{api_base}/projects/{billing_project}/queries/{job_id}?maxResults={page_size}&startIndex={offset}",
                 );
                 if !location.is_empty() {
                     url.push_str(&format!("&location={location}"));
                 }
 
-                let resp = match client.get(&url).bearer_auth(&access_token).send().await {
+                let resp = match auth.authorize(client.get(&url)).send().await {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = tx
@@ -997,14 +1136,21 @@ impl DatasourceProvider for BigQueryProvider {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = tx
-                            .send(Err(Error::Internal(format!(
-                                "Failed to parse BigQuery results page: {e}"
-                            ))))
+                            .send(Err(auth.parse_failure(
+                                status_code,
+                                Error::Internal(format!(
+                                    "Failed to parse BigQuery results page: {e}"
+                                )),
+                            )))
                             .await;
                         return;
                     }
                 };
 
+                if let Some(e) = auth.adc_error(status_code, &page) {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
                 if status_code.is_client_error() || status_code.is_server_error() {
                     let msg = extract_bigquery_error(&page);
                     let _ = tx.send(Err(Error::Internal(msg))).await;
@@ -1253,7 +1399,8 @@ fn resolve_kyomi_oauth_token(user_context: Option<&UserContext>) -> Result<Strin
 ///
 /// This is the single entry point for any code that needs a GCP access token
 /// (catalog refresh, query execution, project discovery, etc.).
-/// It handles all three auth modes: kyomi_oauth, enterprise_oauth, service_account.
+/// It handles every auth mode: kyomi_oauth, enterprise_oauth, service_account
+/// and adc.
 pub async fn resolve_access_token(
     connection_config: &Value,
     credentials: &Value,
@@ -1283,10 +1430,128 @@ pub async fn resolve_access_token(
                 exchange_service_account_jwt(&client, connection_config).await?;
             Ok(token)
         }
+        "adc" => {
+            let resolved = google_adc::resolve(&client, &AdcEndpoints::google()).await?;
+            Ok(resolved.access.token)
+        }
         other => Err(Error::Provider(format!(
             "Unknown BigQuery auth_mode: {other}"
         ))),
     }
+}
+
+/// Resolve a BigQuery access token together with the quota project to send
+/// with it, for code that calls Google's APIs without building a provider
+/// (Kyomi's BigQuery catalog indexer).
+///
+/// For `adc` the token comes from Application Default Credentials and carries
+/// the credential's `quota_project_id`. For every other mode it is exactly the
+/// token [`resolve_access_token`] returns, with no quota project.
+pub async fn resolve_google_access(
+    connection_config: &Value,
+    credentials: &Value,
+    user_context: Option<&UserContext>,
+) -> Result<GoogleAccessToken, Error> {
+    resolve_google_access_with(
+        connection_config,
+        credentials,
+        user_context,
+        &AdcEndpoints::google(),
+    )
+    .await
+}
+
+/// [`resolve_google_access`] with the ADC endpoints given (tests only pass
+/// anything but Google's).
+pub(crate) async fn resolve_google_access_with(
+    connection_config: &Value,
+    credentials: &Value,
+    user_context: Option<&UserContext>,
+    endpoints: &AdcEndpoints,
+) -> Result<GoogleAccessToken, Error> {
+    let is_adc = connection_config.get("auth_mode").and_then(|v| v.as_str()) == Some("adc");
+    if is_adc {
+        let client = crate::http_client()?;
+        let resolved = google_adc::resolve(&client, endpoints).await?;
+        return Ok(resolved.access);
+    }
+    let token = resolve_access_token(connection_config, credentials, user_context).await?;
+    Ok(GoogleAccessToken::without_quota_project(token))
+}
+
+/// A parsed GCP service account key. Only the fields Kyomi uses are read; in
+/// particular `token_uri` (and any other URL in the file) is ignored.
+pub(crate) struct ServiceAccountKey {
+    client_email: String,
+    private_key: String,
+    project_id: Option<String>,
+}
+
+impl std::fmt::Debug for ServiceAccountKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceAccountKey")
+            .field("client_email", &self.client_email)
+            .field("private_key", &"[REDACTED]")
+            .field("project_id", &self.project_id)
+            .finish()
+    }
+}
+
+impl ServiceAccountKey {
+    /// Read the key fields from a parsed key file.
+    pub(crate) fn from_value(sa_json: &Value) -> Result<Self, Error> {
+        let client_email = sa_json
+            .get("client_email")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::Provider("Service account JSON missing client_email".into()))?;
+
+        let private_key = sa_json
+            .get("private_key")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::Provider("Service account JSON missing private_key".into()))?;
+
+        let project_id = sa_json
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        Ok(Self {
+            client_email: client_email.to_string(),
+            private_key: private_key.to_string(),
+            project_id: Some(project_id).filter(|p| !p.is_empty()),
+        })
+    }
+
+    /// The key's `project_id`, when it has one.
+    pub(crate) fn project_id(&self) -> Option<&str> {
+        self.project_id.as_deref()
+    }
+}
+
+/// Sign the RS256 JWT that is exchanged for an access token. `scope` is the
+/// space-separated scope claim; the audience is always [`GOOGLE_TOKEN_URL`].
+pub(crate) fn sign_service_account_jwt(
+    key: &ServiceAccountKey,
+    scope: &str,
+) -> Result<String, Error> {
+    let now = chrono::Utc::now().timestamp();
+    let claims = serde_json::json!({
+        "iss": key.client_email,
+        "scope": scope,
+        "aud": GOOGLE_TOKEN_URL,
+        "iat": now,
+        "exp": now + 3600,
+    });
+
+    let encoding_key = jsonwebtoken::EncodingKey::from_rsa_pem(key.private_key.as_bytes())
+        .map_err(|e| {
+            Error::Internal(format!("Failed to parse service account private key: {e}"))
+        })?;
+
+    let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    jsonwebtoken::encode(&header, &claims, &encoding_key)
+        .map_err(|e| Error::Internal(format!("Failed to sign service account JWT: {e}")))
 }
 
 /// Parse a GCP service account JSON and exchange a signed JWT for an access
@@ -1298,6 +1563,16 @@ pub async fn resolve_access_token(
 pub async fn exchange_service_account_jwt(
     client: &reqwest::Client,
     connection_config: &Value,
+) -> Result<(String, String), Error> {
+    exchange_service_account_jwt_with(client, connection_config, &AdcEndpoints::google()).await
+}
+
+/// [`exchange_service_account_jwt`] with the token endpoint given. Production
+/// always passes Google's; only tests build [`AdcEndpoints`] for a mock server.
+pub(crate) async fn exchange_service_account_jwt_with(
+    client: &reqwest::Client,
+    connection_config: &Value,
+    endpoints: &AdcEndpoints,
 ) -> Result<(String, String), Error> {
     let sa_json_str = connection_config
         .get("service_account_json")
@@ -1312,79 +1587,40 @@ pub async fn exchange_service_account_jwt(
     let sa_json: Value = serde_json::from_str(sa_json_str)
         .map_err(|e| Error::Provider(format!("Invalid service_account_json: {e}")))?;
 
-    let client_email = sa_json
-        .get("client_email")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| Error::Provider("Service account JSON missing client_email".into()))?;
+    let key = ServiceAccountKey::from_value(&sa_json)?;
+    let project_id = key.project_id().unwrap_or("").to_string();
 
-    let private_key_pem = sa_json
-        .get("private_key")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| Error::Provider("Service account JSON missing private_key".into()))?;
+    let jwt = sign_service_account_jwt(&key, &BIGQUERY_SCOPES.join(" "))?;
 
-    let project_id = sa_json
-        .get("project_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    // Build JWT claims
-    let now = chrono::Utc::now().timestamp();
-    let claims = serde_json::json!({
-        "iss": client_email,
-        "scope": SERVICE_ACCOUNT_SCOPES,
-        "aud": GOOGLE_TOKEN_URL,
-        "iat": now,
-        "exp": now + 3600,
-    });
-
-    // Sign the JWT with RS256
-    let encoding_key = jsonwebtoken::EncodingKey::from_rsa_pem(private_key_pem.as_bytes())
-        .map_err(|e| {
-            Error::Internal(format!("Failed to parse service account private key: {e}"))
-        })?;
-
-    let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
-    let jwt = jsonwebtoken::encode(&header, &claims, &encoding_key)
-        .map_err(|e| Error::Internal(format!("Failed to sign service account JWT: {e}")))?;
-
-    // Exchange the JWT for an access token
-    let params = [
-        ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-        ("assertion", &jwt),
-    ];
-
-    let response = tokio::time::timeout(
-        crate::OAUTH_REFRESH_TIMEOUT,
-        client.post(GOOGLE_TOKEN_URL).form(&params).send(),
+    let grant = post_token_form(
+        client,
+        endpoints.token_url(),
+        &[("grant_type", JWT_BEARER_GRANT), ("assertion", &jwt)],
     )
     .await
-    .map_err(|_| Error::Internal("Service account token exchange timed out".into()))?
-    .map_err(|e| Error::Internal(format!("Service account token exchange HTTP failed: {e}")))?;
+    .map_err(service_account_exchange_error)?;
 
-    let status = response.status();
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|e| Error::Internal(format!("Failed to parse token exchange response: {e}")))?;
+    Ok((grant.access_token, project_id))
+}
 
-    if !status.is_success() {
-        let error = body
-            .get("error_description")
-            .and_then(|d| d.as_str())
-            .unwrap_or("Token exchange failed");
-        return Err(Error::Internal(format!(
-            "Service account token exchange failed: {error}"
-        )));
+/// The `service_account` mode's error texts for a failed exchange.
+fn service_account_exchange_error(error: GrantError) -> Error {
+    match error {
+        GrantError::Timeout => Error::Internal("Service account token exchange timed out".into()),
+        GrantError::Network(e) => {
+            Error::Internal(format!("Service account token exchange HTTP failed: {e}"))
+        }
+        GrantError::Unreadable(e) => {
+            Error::Internal(format!("Failed to parse token exchange response: {e}"))
+        }
+        GrantError::Rejected { description, .. } => Error::Internal(format!(
+            "Service account token exchange failed: {}",
+            description.as_deref().unwrap_or("Token exchange failed")
+        )),
+        GrantError::MissingToken => {
+            Error::Internal("Token exchange response missing access_token".into())
+        }
     }
-
-    let access_token = body
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| Error::Internal("Token exchange response missing access_token".into()))?
-        .to_string();
-
-    Ok((access_token, project_id))
 }
 
 /// Convert a BigQuery JSON row (from the `rows[].f[].v` structure) directly
