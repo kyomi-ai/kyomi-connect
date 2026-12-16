@@ -649,6 +649,7 @@ impl russh::client::Handler for TunnelClientHandler {
         let actual = server_public_key
             .fingerprint(russh::keys::HashAlg::Sha256)
             .to_string();
+        let first_key = self.presented.info().is_none();
         self.presented.set(HostKeyInfo {
             fingerprint: actual.clone(),
             key_type: server_public_key.algorithm().to_string(),
@@ -657,11 +658,14 @@ impl russh::client::Handler for TunnelClientHandler {
         match &self.policy {
             HostKeyPolicy::Capture => Ok(false),
             HostKeyPolicy::Unpinned => {
-                tracing::warn!(
-                    fingerprint = %actual,
-                    "Accepting SSH host key without verification (no ssh_host_fingerprint \
-                     configured); confirm the host key in the datasource settings"
-                );
+                // Warn once per tunnel, not on every re-key of a long-lived one.
+                if first_key {
+                    tracing::warn!(
+                        fingerprint = %actual,
+                        "Accepting SSH host key without verification (no ssh_host_fingerprint \
+                         configured); confirm the host key in the datasource settings"
+                    );
+                }
                 Ok(true)
             }
             HostKeyPolicy::Pinned(expected) => {
