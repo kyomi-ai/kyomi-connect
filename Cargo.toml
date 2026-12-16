@@ -37,7 +37,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # SSH tunneling. 0.65 clears RUSTSEC-2026-0154 and -0492 to -0496. It resolves in
 # the downstream `kyomi` app next to `webauthn-rs` -> `crypto-glue` (checked
 # 2026-12-16); re-check that when raising the version.
-russh = "0.65"
+russh = "0.66"
 
 # Type support
 rust_decimal = { version = "1", features = ["serde-with-str"] }
