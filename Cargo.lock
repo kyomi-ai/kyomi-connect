@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "kyomi-datasource"
-version = "1.7.1"
+version = "1.7.3"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -2892,6 +2892,7 @@ dependencies = [
  "tonic",
  "tower-service",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "wiremock",
 ]

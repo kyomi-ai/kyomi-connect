@@ -2072,6 +2072,55 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         assert!(err.to_string().contains("failed"), "got: {err}");
     }
 
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCapture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// An unpinned tunnel warns once, however many times the server presents its
+    /// key (a re-key of a long-lived tunnel presents it again).
+    #[tokio::test]
+    async fn unpinned_host_key_is_warned_about_once_per_tunnel() {
+        use russh::client::Handler;
+        use russh::keys::PublicKeyOrCertificate;
+        let host = SshTunnel::parse_private_key(ENCRYPTED_ED25519_KEY, Some("hunter42")).unwrap();
+        let offered = PublicKeyOrCertificate::from(host.public_key().clone());
+        let capture = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut handler = TunnelClientHandler {
+            policy: HostKeyPolicy::Unpinned,
+            presented: PresentedHostKey::default(),
+        };
+        assert!(handler.check_server_key(&offered).await.unwrap());
+        assert!(handler.check_server_key(&offered).await.unwrap());
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            log.matches("Accepting SSH host key without verification")
+                .count(),
+            1,
+            "log was: {log}"
+        );
+    }
+
     #[tokio::test]
     async fn host_certificate_is_rejected_with_or_without_a_pin() {
         use russh::client::Handler;
