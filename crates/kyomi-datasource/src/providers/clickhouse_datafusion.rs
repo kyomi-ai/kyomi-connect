@@ -624,6 +624,15 @@ mod portable_transport_tests {
                 let (tcp, _) = listener.accept().await.unwrap();
                 match tls.accept(tcp).await {
                     Ok(mut stream) => {
+                        assert_eq!(
+                            stream
+                                .get_ref()
+                                .1
+                                .negotiated_key_exchange_group()
+                                .unwrap()
+                                .name(),
+                            tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+                        );
                         let mut request = [0; 4096];
                         assert!(stream.read(&mut request).await.unwrap() > 0);
                         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
