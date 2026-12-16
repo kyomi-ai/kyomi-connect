@@ -881,6 +881,31 @@ fn create_socket_directory(
 // Helper to extract SSH config from connection_config JSON
 // ---------------------------------------------------------------------------
 
+/// The pinned host-key fingerprint (`ssh_host_fingerprint`) in a datasource's
+/// `connection_config`. A tunnel cannot connect without one, so callers that
+/// save a config use this to refuse an SSH tunnel with no confirmed host key.
+///
+/// # Errors
+///
+/// Returns [`HOST_KEY_UNCONFIRMED`] if it is missing or blank, and a
+/// different error if it is not a `SHA256:...` fingerprint.
+pub fn pinned_fingerprint(config: &serde_json::Value) -> kyomi_connect_protocol::Result<String> {
+    match config
+        .get("ssh_host_fingerprint")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(f) if f.starts_with("SHA256:") => Ok(f.to_string()),
+        Some(_) => Err(Error::Provider(
+            "ssh_host_fingerprint must be a SHA256 fingerprint (SHA256:...), as printed by \
+             `ssh-keygen -lf`"
+                .into(),
+        )),
+        None => Err(Error::Provider(HOST_KEY_UNCONFIRMED.into())),
+    }
+}
+
 /// Configuration for SSH tunnel extracted from a datasource's `connection_config`.
 #[derive(Debug)]
 pub struct SshTunnelConfig {
@@ -962,21 +987,9 @@ impl SshTunnelConfig {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let host_fingerprint = match config
-            .get("ssh_host_fingerprint")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(f) if f.starts_with("SHA256:") => f.to_string(),
-            Some(_) => {
-                return Some(Err(Error::Provider(
-                    "ssh_host_fingerprint must be a SHA256 fingerprint (SHA256:...), as printed \
-                     by `ssh-keygen -lf`"
-                        .into(),
-                )));
-            }
-            None => return Some(Err(Error::Provider(HOST_KEY_UNCONFIRMED.into()))),
+        let host_fingerprint = match pinned_fingerprint(config) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
         };
 
         Some(Ok(Self {
@@ -1065,6 +1078,17 @@ mod tests {
                 .expect_err("a blank fingerprint must be refused");
             assert_eq!(err.to_string(), HOST_KEY_UNCONFIRMED);
         }
+    }
+
+    #[test]
+    fn pinned_fingerprint_is_the_one_check_a_saved_config_must_pass() {
+        let mut config = serde_json::json!({});
+        assert_eq!(
+            pinned_fingerprint(&config).unwrap_err().to_string(),
+            HOST_KEY_UNCONFIRMED
+        );
+        config["ssh_host_fingerprint"] = serde_json::json!(" SHA256:abc\n");
+        assert_eq!(pinned_fingerprint(&config).unwrap(), "SHA256:abc");
     }
 
     #[test]
