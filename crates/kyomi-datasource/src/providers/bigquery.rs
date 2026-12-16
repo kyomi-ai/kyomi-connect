@@ -8,10 +8,21 @@
 //!
 //! | Mode | Description |
 //! |------|-------------|
-//! | `kyomi_oauth` | Kyomi's own Google OAuth — access token from `UserContext.oauth_data` |
+//! | `kyomi_oauth` | Kyomi's own Google OAuth — access token from `UserContext.oauth_data`; renewed in memory when `oauth_data` also carries the OAuth client ([`OAUTH_DATA_CLIENT_ID`], [`OAUTH_DATA_CLIENT_SECRET`]) |
 //! | `enterprise_oauth` | Per-datasource enterprise OAuth — token from `credentials["oauth_access_token"]` |
 //! | `service_account` | GCP service account key — JWT signed and exchanged for access token |
 //! | `adc` | Google Application Default Credentials of the machine running Kyomi (see [`super::google_adc`]) |
+//!
+//! ## Token lifetime
+//!
+//! A provider asks its token source before every request (see
+//! [`super::google_token`]), so a provider, query or result stream that
+//! outlives an access token keeps working: tokens are renewed through the
+//! shared cache before they expire, and a request Google answers 401 is sent
+//! once more with a new token. `kyomi_oauth` and `enterprise_oauth` renew only
+//! when a refresh token and the OAuth client are present (see the table
+//! above); without them a 401 is reported as an expired sign-in or
+//! authorization.
 //!
 //! ## Connection Config
 //!
@@ -32,19 +43,31 @@
 //! | `billing_project` | string | Per-user billing project override |
 //! | `oauth_access_token` | string | OAuth access token (for `enterprise_oauth` mode) |
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use regex::Regex;
 use serde_json::Value;
 
 use super::google_adc::{
-    self, AdcEndpoints, GoogleAccessToken, GrantError, JWT_BEARER_GRANT, post_token_form,
+    self, AdcEndpoints, GoogleAccessToken, GrantError, JWT_BEARER_GRANT, TokenGrant,
+    post_token_form,
 };
+use super::google_token::TokenSource;
 use crate::factory::UserContext;
 use crate::provider::{ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus};
 use crate::type_mapping::map_bigquery_type;
 use kyomi_connect_protocol::Error;
+
+/// Where `UserContext.oauth_data` carries the Google OAuth client id that
+/// issued the user's tokens. With [`OAUTH_DATA_CLIENT_SECRET`] and the user's
+/// `google_oauth_tokens.refresh_token` it lets a `kyomi_oauth` provider renew
+/// its access token itself.
+pub const OAUTH_DATA_CLIENT_ID: &str = "google_oauth_client_id";
+
+/// Where `UserContext.oauth_data` carries that OAuth client's secret. It is
+/// never logged, shown by `Debug` or put in an error.
+pub const OAUTH_DATA_CLIENT_SECRET: &str = "google_oauth_client_secret";
 
 /// Base URL for the BigQuery REST API v2.
 const BIGQUERY_API_BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
@@ -122,35 +145,119 @@ impl std::fmt::Debug for BigQueryProvider {
     }
 }
 
-/// What a request needs to be authorized and what a Google error means for the
+/// How a request gets its token and what a Google error means for the
 /// credential. Cloned into the Arrow stream task.
 #[derive(Clone, Debug)]
 struct RequestAuth {
-    access: GoogleAccessToken,
+    source: Arc<TokenSource>,
+}
+
+/// Why a request could not be sent.
+enum SendFailure {
+    /// No access token could be got for it.
+    Token(Error),
+    /// The HTTP request failed.
+    Http(reqwest::Error),
+}
+
+impl SendFailure {
+    /// A token error as it is; an HTTP failure as `describe` words it.
+    fn into_error(self, describe: impl FnOnce(reqwest::Error) -> Error) -> Error {
+        match self {
+            Self::Token(e) => e,
+            Self::Http(e) => describe(e),
+        }
+    }
+}
+
+/// A response to a request sent with [`RequestAuth::send`].
+struct AuthedResponse {
+    response: reqwest::Response,
+    /// The quota project sent with the token the request used.
+    quota_project: Option<String>,
+    source: Arc<TokenSource>,
 }
 
 impl RequestAuth {
-    fn authorize(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        self.access.authorize(req)
+    /// Send the request `build` makes with the source's current token. When
+    /// Google answers 401 the token is replaced and the request is sent once
+    /// more, so a token that expired mid-query (or mid-stream) is not the end
+    /// of it. `build` runs once per attempt.
+    async fn send(
+        &self,
+        build: impl Fn(&GoogleAccessToken) -> reqwest::RequestBuilder,
+    ) -> Result<AuthedResponse, SendFailure> {
+        let access = self
+            .source
+            .access()
+            .await
+            .map_err(SendFailure::Token)?
+            .access;
+        let mut sent_with = access;
+        let mut response = build(&sent_with).send().await.map_err(SendFailure::Http)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let Some(renewed) = self
+                .source
+                .renewed_after_rejection(&sent_with)
+                .await
+                .map_err(SendFailure::Token)?
+        {
+            response = build(&renewed).send().await.map_err(SendFailure::Http)?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                // Not worth keeping: the next request should get a new one.
+                renewed.evict_cached();
+            }
+            sent_with = renewed;
+        }
+        Ok(AuthedResponse {
+            response,
+            quota_project: sent_with.quota_project,
+            source: self.source.clone(),
+        })
     }
+}
 
-    /// The error for a response whose body was not JSON: an `adc` 401 is still
-    /// the expired-login error (and evicts), anything else is `fallback`.
-    fn parse_failure(&self, status: reqwest::StatusCode, fallback: Error) -> Error {
-        self.adc_error(status, &Value::Null).unwrap_or(fallback)
-    }
-
-    /// For an `adc` provider, the specific error for a response that says the
-    /// credential or its quota project is the problem; `None` otherwise.
+impl AuthedResponse {
+    /// Read the JSON body. A response that says the credential or its quota
+    /// project is the problem becomes that error (also when the body is not
+    /// JSON); `parse_error` words any other unreadable body.
     ///
-    /// - 401: Google rejected the token; its cache entry is evicted.
+    /// - 401: Google rejected the token even after it was replaced.
     /// - 403 `USER_PROJECT_DENIED`: the quota project is not usable.
-    fn adc_error(&self, status: reqwest::StatusCode, body: &Value) -> Option<Error> {
+    async fn read_json(
+        self,
+        parse_error: impl FnOnce(reqwest::Error) -> Error,
+    ) -> Result<(reqwest::StatusCode, Value), Error> {
+        let status = self.response.status();
+        let body = match self.response.json::<Value>().await {
+            Ok(body) => body,
+            Err(e) => {
+                return Err(Self::rejection(
+                    &self.source,
+                    &self.quota_project,
+                    status,
+                    &Value::Null,
+                )
+                .unwrap_or_else(|| parse_error(e)));
+            }
+        };
+        match Self::rejection(&self.source, &self.quota_project, status, &body) {
+            Some(e) => Err(e),
+            None => Ok((status, body)),
+        }
+    }
+
+    fn rejection(
+        source: &TokenSource,
+        quota_project: &Option<String>,
+        status: reqwest::StatusCode,
+        body: &Value,
+    ) -> Option<Error> {
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            return self.access.evict_rejected();
+            return Some(source.rejected_error());
         }
         if status == reqwest::StatusCode::FORBIDDEN && is_user_project_denied(body) {
-            let project = self.access.quota_project.as_deref()?;
+            let project = quota_project.as_deref()?;
             return Some(google_adc::quota_project_denied_error(project));
         }
         None
@@ -218,47 +325,16 @@ impl BigQueryProvider {
 
         let client = crate::http_client()?;
 
-        let (access, sa_project_id) = match auth_mode {
-            "kyomi_oauth" => {
-                let token = resolve_kyomi_oauth_token(user_context)?;
-                tracing::info!("BigQuery: Using Kyomi OAuth token");
-                (GoogleAccessToken::without_quota_project(token), None)
-            }
-            "enterprise_oauth" => {
-                let token = credentials
-                    .get("oauth_access_token")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        Error::Provider(
-                            "BigQuery enterprise_oauth requires oauth_access_token in credentials"
-                                .into(),
-                        )
-                    })?
-                    .to_string();
-                tracing::info!("BigQuery: Using enterprise OAuth token");
-                (GoogleAccessToken::without_quota_project(token), None)
-            }
-            "service_account" => {
-                let (token, project_id) =
-                    exchange_service_account_jwt(&client, connection_config).await?;
-                tracing::info!("BigQuery: Using service account JWT");
-                (
-                    GoogleAccessToken::without_quota_project(token),
-                    Some(project_id),
-                )
-            }
-            "adc" => {
-                let resolved = google_adc::resolve(&client, endpoints).await?;
-                tracing::info!("BigQuery: Using Application Default Credentials");
-                (resolved.access, resolved.credential_project)
-            }
-            other => {
-                return Err(Error::Provider(format!(
-                    "Unknown BigQuery auth_mode: {other}"
-                )));
-            }
-        };
+        let source = TokenSource::for_connection(
+            client.clone(),
+            endpoints.clone(),
+            connection_config,
+            credentials,
+            user_context,
+        )?;
+        // Get the first token now so a bad credential fails at creation, and
+        // to learn the credential's own project.
+        let sa_project_id = source.access().await?.credential_project;
 
         let billing_project =
             resolve_billing_project(connection_config, credentials, sa_project_id.as_deref())
@@ -277,7 +353,9 @@ impl BigQueryProvider {
 
         Ok(Self {
             client,
-            auth: RequestAuth { access },
+            auth: RequestAuth {
+                source: Arc::new(source),
+            },
             api_base: BIGQUERY_API_BASE.to_string(),
             resource_manager_base: GCP_RESOURCE_MANAGER_URL.to_string(),
             billing_project,
@@ -315,25 +393,21 @@ impl BigQueryProvider {
 
             let response = tokio::time::timeout(
                 crate::DATASOURCE_TIMEOUT_CONNECT,
-                self.auth.authorize(self.client.get(&url)).send(),
+                self.auth.send(|t| t.authorize(self.client.get(&url))),
             )
             .await
             .map_err(|_| Error::Internal("GCP Resource Manager API request timed out".into()))?
             .map_err(|e| {
-                Error::Internal(format!("GCP Resource Manager API request failed: {e}"))
+                e.into_error(|e| {
+                    Error::Internal(format!("GCP Resource Manager API request failed: {e}"))
+                })
             })?;
 
-            let status_code = response.status();
-            let body: Value = response.json().await.map_err(|e| {
-                self.auth.parse_failure(
-                    status_code,
-                    Error::Internal(format!("Failed to parse Resource Manager response: {e}")),
-                )
-            })?;
-
-            if let Some(e) = self.auth.adc_error(status_code, &body) {
-                return Err(e);
-            }
+            let (status_code, body) = response
+                .read_json(|e| {
+                    Error::Internal(format!("Failed to parse Resource Manager response: {e}"))
+                })
+                .await?;
             if status_code.is_client_error() || status_code.is_server_error() {
                 let msg = body
                     .get("error")
@@ -415,11 +489,11 @@ impl BigQueryProvider {
             } else {
                 crate::DATASOURCE_TIMEOUT_QUERY
             },
-            self.auth
-                .authorize(self.client.post(&url))
-                .header("Content-Type", "application/json")
-                .json(&body)
-                .send(),
+            self.auth.send(|t| {
+                t.authorize(self.client.post(&url))
+                    .header("Content-Type", "application/json")
+                    .json(&body)
+            }),
         )
         .await
         .map_err(|_| {
@@ -428,19 +502,13 @@ impl BigQueryProvider {
                 crate::DATASOURCE_TIMEOUT_QUERY.as_secs()
             ))
         })?
-        .map_err(|e| Error::Internal(format!("BigQuery HTTP request failed: {e}")))?;
-
-        let status_code = response.status();
-        let response_body: Value = response.json().await.map_err(|e| {
-            self.auth.parse_failure(
-                status_code,
-                Error::Internal(format!("Failed to parse BigQuery response: {e}")),
-            )
+        .map_err(|e| {
+            e.into_error(|e| Error::Internal(format!("BigQuery HTTP request failed: {e}")))
         })?;
 
-        if let Some(e) = self.auth.adc_error(status_code, &response_body) {
-            return Err(e);
-        }
+        let (status_code, response_body) = response
+            .read_json(|e| Error::Internal(format!("Failed to parse BigQuery response: {e}")))
+            .await?;
         if status_code.is_client_error() || status_code.is_server_error() {
             let msg = extract_bigquery_error(&response_body);
             return Err(Error::Internal(msg));
@@ -543,22 +611,17 @@ impl BigQueryProvider {
 
             let response = self
                 .auth
-                .authorize(self.client.get(&url))
-                .send()
+                .send(|t| t.authorize(self.client.get(&url)))
                 .await
-                .map_err(|e| Error::Internal(format!("BigQuery poll failed: {e}")))?;
+                .map_err(|e| {
+                    e.into_error(|e| Error::Internal(format!("BigQuery poll failed: {e}")))
+                })?;
 
-            let status_code = response.status();
-            let body: Value = response.json().await.map_err(|e| {
-                self.auth.parse_failure(
-                    status_code,
-                    Error::Internal(format!("Failed to parse BigQuery poll response: {e}")),
-                )
-            })?;
-
-            if let Some(e) = self.auth.adc_error(status_code, &body) {
-                return Err(e);
-            }
+            let (_status_code, body) = response
+                .read_json(|e| {
+                    Error::Internal(format!("Failed to parse BigQuery poll response: {e}"))
+                })
+                .await?;
 
             let state = body
                 .get("status")
@@ -602,22 +665,17 @@ impl BigQueryProvider {
 
         let response = self
             .auth
-            .authorize(self.client.get(&url))
-            .send()
+            .send(|t| t.authorize(self.client.get(&url)))
             .await
-            .map_err(|e| Error::Internal(format!("BigQuery get results failed: {e}")))?;
+            .map_err(|e| {
+                e.into_error(|e| Error::Internal(format!("BigQuery get results failed: {e}")))
+            })?;
 
-        let status_code = response.status();
-        let mut results_body: Value = response.json().await.map_err(|e| {
-            self.auth.parse_failure(
-                status_code,
-                Error::Internal(format!("Failed to parse BigQuery results response: {e}")),
-            )
-        })?;
-
-        if let Some(e) = self.auth.adc_error(status_code, &results_body) {
-            return Err(e);
-        }
+        let (status_code, mut results_body) = response
+            .read_json(|e| {
+                Error::Internal(format!("Failed to parse BigQuery results response: {e}"))
+            })
+            .await?;
         if status_code.is_client_error() || status_code.is_server_error() {
             let msg = extract_bigquery_error(&results_body);
             return Err(Error::Internal(msg));
@@ -648,11 +706,11 @@ impl DatasourceProvider for BigQueryProvider {
 
         let response = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_CONNECT,
-            self.auth
-                .authorize(self.client.post(&url))
-                .header("Content-Type", "application/json")
-                .json(&body)
-                .send(),
+            self.auth.send(|t| {
+                t.authorize(self.client.post(&url))
+                    .header("Content-Type", "application/json")
+                    .json(&body)
+            }),
         )
         .await
         .map_err(|_| {
@@ -661,21 +719,17 @@ impl DatasourceProvider for BigQueryProvider {
                 crate::DATASOURCE_TIMEOUT_CONNECT.as_secs()
             ))
         })?
-        .map_err(|e| Error::Internal(format!("BigQuery test connection failed: {e}")))?;
-
-        let status_code = response.status();
-        let response_body: Value = response.json().await.map_err(|e| {
-            self.auth.parse_failure(
-                status_code,
-                Error::Internal(format!(
-                    "Failed to parse BigQuery test connection response: {e}"
-                )),
-            )
+        .map_err(|e| {
+            e.into_error(|e| Error::Internal(format!("BigQuery test connection failed: {e}")))
         })?;
 
-        if let Some(e) = self.auth.adc_error(status_code, &response_body) {
-            return Err(e);
-        }
+        let (status_code, response_body) = response
+            .read_json(|e| {
+                Error::Internal(format!(
+                    "Failed to parse BigQuery test connection response: {e}"
+                ))
+            })
+            .await?;
         if status_code.is_client_error() || status_code.is_server_error() {
             let msg = extract_bigquery_error(&response_body);
             return Err(Error::Internal(format!(
@@ -915,19 +969,20 @@ impl DatasourceProvider for BigQueryProvider {
 
                 let resp = match tokio::time::timeout(
                     crate::DATASOURCE_TIMEOUT_QUERY,
-                    auth.authorize(client.post(&url))
-                        .header("Content-Type", "application/json")
-                        .json(&body)
-                        .send(),
+                    auth.send(|t| {
+                        t.authorize(client.post(&url))
+                            .header("Content-Type", "application/json")
+                            .json(&body)
+                    }),
                 )
                 .await
                 {
                     Ok(Ok(r)) => r,
                     Ok(Err(e)) => {
                         let _ = tx
-                            .send(Err(Error::Internal(format!(
-                                "BigQuery job submission failed: {e}"
-                            ))))
+                            .send(Err(e.into_error(|e| {
+                                Error::Internal(format!("BigQuery job submission failed: {e}"))
+                            })))
                             .await;
                         return;
                     }
@@ -942,26 +997,18 @@ impl DatasourceProvider for BigQueryProvider {
                     }
                 };
 
-                let status_code = resp.status();
-                let response_body: serde_json::Value = match resp.json().await {
+                let (status_code, response_body) = match resp
+                    .read_json(|e| {
+                        Error::Internal(format!("Failed to parse BigQuery submit response: {e}"))
+                    })
+                    .await
+                {
                     Ok(v) => v,
                     Err(e) => {
-                        let _ = tx
-                            .send(Err(auth.parse_failure(
-                                status_code,
-                                Error::Internal(format!(
-                                    "Failed to parse BigQuery submit response: {e}"
-                                )),
-                            )))
-                            .await;
+                        let _ = tx.send(Err(e)).await;
                         return;
                     }
                 };
-
-                if let Some(e) = auth.adc_error(status_code, &response_body) {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
                 if status_code.is_client_error() || status_code.is_server_error() {
                     let msg = extract_bigquery_error(&response_body);
                     let _ = tx.send(Err(Error::Internal(msg))).await;
@@ -1032,38 +1079,33 @@ impl DatasourceProvider for BigQueryProvider {
                             poll_url.push_str(&format!("?location={location}"));
                         }
 
-                        let poll_resp = match auth.authorize(client.get(&poll_url)).send().await {
-                            Ok(r) => r,
-                            Err(e) => {
-                                let _ = tx
-                                    .send(Err(Error::Internal(format!(
-                                        "BigQuery poll failed: {e}"
-                                    ))))
-                                    .await;
-                                return;
-                            }
-                        };
+                        let poll_resp =
+                            match auth.send(|t| t.authorize(client.get(&poll_url))).await {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    let _ = tx
+                                        .send(Err(e.into_error(|e| {
+                                            Error::Internal(format!("BigQuery poll failed: {e}"))
+                                        })))
+                                        .await;
+                                    return;
+                                }
+                            };
 
-                        let poll_status = poll_resp.status();
-                        let poll_body: serde_json::Value = match poll_resp.json().await {
+                        let (_poll_status, poll_body) = match poll_resp
+                            .read_json(|e| {
+                                Error::Internal(format!(
+                                    "Failed to parse BigQuery poll response: {e}"
+                                ))
+                            })
+                            .await
+                        {
                             Ok(v) => v,
                             Err(e) => {
-                                let _ = tx
-                                    .send(Err(auth.parse_failure(
-                                        poll_status,
-                                        Error::Internal(format!(
-                                            "Failed to parse BigQuery poll response: {e}"
-                                        )),
-                                    )))
-                                    .await;
+                                let _ = tx.send(Err(e)).await;
                                 return;
                             }
                         };
-
-                        if let Some(e) = auth.adc_error(poll_status, &poll_body) {
-                            let _ = tx.send(Err(e)).await;
-                            return;
-                        }
 
                         let state = poll_body
                             .get("status")
@@ -1119,38 +1161,30 @@ impl DatasourceProvider for BigQueryProvider {
                     url.push_str(&format!("&location={location}"));
                 }
 
-                let resp = match auth.authorize(client.get(&url)).send().await {
+                let resp = match auth.send(|t| t.authorize(client.get(&url))).await {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = tx
-                            .send(Err(Error::Internal(format!(
-                                "BigQuery results fetch failed: {e}"
-                            ))))
+                            .send(Err(e.into_error(|e| {
+                                Error::Internal(format!("BigQuery results fetch failed: {e}"))
+                            })))
                             .await;
                         return;
                     }
                 };
 
-                let status_code = resp.status();
-                let mut page: serde_json::Value = match resp.json().await {
+                let (status_code, mut page) = match resp
+                    .read_json(|e| {
+                        Error::Internal(format!("Failed to parse BigQuery results page: {e}"))
+                    })
+                    .await
+                {
                     Ok(v) => v,
                     Err(e) => {
-                        let _ = tx
-                            .send(Err(auth.parse_failure(
-                                status_code,
-                                Error::Internal(format!(
-                                    "Failed to parse BigQuery results page: {e}"
-                                )),
-                            )))
-                            .await;
+                        let _ = tx.send(Err(e)).await;
                         return;
                     }
                 };
-
-                if let Some(e) = auth.adc_error(status_code, &page) {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
                 if status_code.is_client_error() || status_code.is_server_error() {
                     let msg = extract_bigquery_error(&page);
                     let _ = tx.send(Err(Error::Internal(msg))).await;
@@ -1371,7 +1405,9 @@ impl DatasourceProvider for BigQueryProvider {
 /// Extract the Google OAuth access token from the user context.
 ///
 /// The token lives at `oauth_data.google_oauth_tokens.access_token`.
-fn resolve_kyomi_oauth_token(user_context: Option<&UserContext>) -> Result<String, Error> {
+pub(crate) fn resolve_kyomi_oauth_token(
+    user_context: Option<&UserContext>,
+) -> Result<String, Error> {
     let ctx = user_context.ok_or_else(|| {
         Error::Provider("BigQuery kyomi_oauth mode requires user context with OAuth data".into())
     })?;
@@ -1401,43 +1437,20 @@ fn resolve_kyomi_oauth_token(user_context: Option<&UserContext>) -> Result<Strin
 /// (catalog refresh, query execution, project discovery, etc.).
 /// It handles every auth mode: kyomi_oauth, enterprise_oauth, service_account
 /// and adc.
+///
+/// The token comes from the shared cache and can have as little as five
+/// minutes left, where it used to be a fresh one with about an hour. A task
+/// that runs longer must call this again instead of holding the token.
 pub async fn resolve_access_token(
     connection_config: &Value,
     credentials: &Value,
     user_context: Option<&UserContext>,
 ) -> Result<String, Error> {
-    let auth_mode = connection_config
-        .get("auth_mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("kyomi_oauth");
-
-    let client = crate::http_client()?;
-
-    match auth_mode {
-        "kyomi_oauth" => resolve_kyomi_oauth_token(user_context),
-        "enterprise_oauth" => credentials
-            .get("oauth_access_token")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .ok_or_else(|| {
-                Error::Provider(
-                    "BigQuery enterprise_oauth requires oauth_access_token in credentials".into(),
-                )
-            }),
-        "service_account" => {
-            let (token, _project_id) =
-                exchange_service_account_jwt(&client, connection_config).await?;
-            Ok(token)
-        }
-        "adc" => {
-            let resolved = google_adc::resolve(&client, &AdcEndpoints::google()).await?;
-            Ok(resolved.access.token)
-        }
-        other => Err(Error::Provider(format!(
-            "Unknown BigQuery auth_mode: {other}"
-        ))),
-    }
+    Ok(
+        resolve_google_access(connection_config, credentials, user_context)
+            .await?
+            .token,
+    )
 }
 
 /// Resolve a BigQuery access token together with the quota project to send
@@ -1447,6 +1460,10 @@ pub async fn resolve_access_token(
 /// For `adc` the token comes from Application Default Credentials and carries
 /// the credential's `quota_project_id`. For every other mode it is exactly the
 /// token [`resolve_access_token`] returns, with no quota project.
+///
+/// The token comes from the shared cache and can have as little as five
+/// minutes left. A task that runs longer must call this again instead of
+/// holding the token.
 pub async fn resolve_google_access(
     connection_config: &Value,
     credentials: &Value,
@@ -1469,14 +1486,14 @@ pub(crate) async fn resolve_google_access_with(
     user_context: Option<&UserContext>,
     endpoints: &AdcEndpoints,
 ) -> Result<GoogleAccessToken, Error> {
-    let is_adc = connection_config.get("auth_mode").and_then(|v| v.as_str()) == Some("adc");
-    if is_adc {
-        let client = crate::http_client()?;
-        let resolved = google_adc::resolve(&client, endpoints).await?;
-        return Ok(resolved.access);
-    }
-    let token = resolve_access_token(connection_config, credentials, user_context).await?;
-    Ok(GoogleAccessToken::without_quota_project(token))
+    let source = TokenSource::for_connection(
+        crate::http_client()?,
+        endpoints.clone(),
+        connection_config,
+        credentials,
+        user_context,
+    )?;
+    Ok(source.access().await?.access)
 }
 
 /// A parsed GCP service account key. Only the fields Kyomi uses are read; in
@@ -1521,6 +1538,30 @@ impl ServiceAccountKey {
             private_key: private_key.to_string(),
             project_id: Some(project_id).filter(|p| !p.is_empty()),
         })
+    }
+
+    /// Read the key from a connection's `service_account_json`.
+    pub(crate) fn from_connection_config(connection_config: &Value) -> Result<Self, Error> {
+        let sa_json_str = connection_config
+            .get("service_account_json")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                Error::Provider(
+                    "BigQuery service_account mode requires service_account_json in connection config"
+                        .into(),
+                )
+            })?;
+
+        let sa_json: Value = serde_json::from_str(sa_json_str)
+            .map_err(|e| Error::Provider(format!("Invalid service_account_json: {e}")))?;
+
+        Self::from_value(&sa_json)
+    }
+
+    /// The token cache entry for this key's access tokens: a hash of the key
+    /// and the scopes, never the key itself.
+    pub(crate) fn cache_key(&self, scopes: &str) -> google_adc::AdcCacheKey {
+        google_adc::AdcCacheKey::for_service_account(&self.client_email, &self.private_key, scopes)
     }
 
     /// The key's `project_id`, when it has one.
@@ -1574,33 +1615,28 @@ pub(crate) async fn exchange_service_account_jwt_with(
     connection_config: &Value,
     endpoints: &AdcEndpoints,
 ) -> Result<(String, String), Error> {
-    let sa_json_str = connection_config
-        .get("service_account_json")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            Error::Provider(
-                "BigQuery service_account mode requires service_account_json in connection config"
-                    .into(),
-            )
-        })?;
-
-    let sa_json: Value = serde_json::from_str(sa_json_str)
-        .map_err(|e| Error::Provider(format!("Invalid service_account_json: {e}")))?;
-
-    let key = ServiceAccountKey::from_value(&sa_json)?;
+    let key = ServiceAccountKey::from_connection_config(connection_config)?;
     let project_id = key.project_id().unwrap_or("").to_string();
 
-    let jwt = sign_service_account_jwt(&key, &BIGQUERY_SCOPES.join(" "))?;
+    let grant = exchange_service_account_grant(client, &key, endpoints).await?;
+    Ok((grant.access_token, project_id))
+}
 
-    let grant = post_token_form(
+/// Exchange a service account key for an access token (with its lifetime).
+pub(crate) async fn exchange_service_account_grant(
+    client: &reqwest::Client,
+    key: &ServiceAccountKey,
+    endpoints: &AdcEndpoints,
+) -> Result<TokenGrant, Error> {
+    let jwt = sign_service_account_jwt(key, &BIGQUERY_SCOPES.join(" "))?;
+
+    post_token_form(
         client,
         endpoints.token_url(),
         &[("grant_type", JWT_BEARER_GRANT), ("assertion", &jwt)],
     )
     .await
-    .map_err(service_account_exchange_error)?;
-
-    Ok((grant.access_token, project_id))
+    .map_err(service_account_exchange_error)
 }
 
 /// The `service_account` mode's error texts for a failed exchange.
