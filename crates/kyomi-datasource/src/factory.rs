@@ -56,7 +56,7 @@ use crate::providers::synapse::SynapseProvider;
 /// BigQuery's `kyomi_oauth` auth mode requires the user's OAuth data
 /// (stored in `User.oauth_data`), which is not part of the datasource
 /// credential system.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UserContext {
     /// User's OAuth data (from `User.oauth_data` column).
     /// Contains `access_token`, `refresh_token`, etc. for Google OAuth.
@@ -65,6 +65,21 @@ pub struct UserContext {
     pub user_email: String,
     /// Current workspace ID.
     pub workspace_id: String,
+}
+
+/// `oauth_data` holds the user's tokens and the OAuth client secret, so
+/// `Debug` never shows it.
+impl std::fmt::Debug for UserContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserContext")
+            .field(
+                "oauth_data",
+                &self.oauth_data.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("user_email", &self.user_email)
+            .field("workspace_id", &self.workspace_id)
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -400,6 +415,28 @@ mod tests {
         assert!(
             err_msg.contains("oauth_access_token"),
             "Error should mention missing oauth_access_token, got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn user_context_debug_never_shows_oauth_data() {
+        let ctx = UserContext {
+            oauth_data: Some(serde_json::json!({
+                "google_oauth_tokens": {"access_token": "at-secret", "refresh_token": "rt-secret"},
+                "google_oauth_client_secret": "cs-secret",
+            })),
+            user_email: "u@example.com".into(),
+            workspace_id: "ws-1".into(),
+        };
+
+        let shown = format!("{ctx:?} {ctx:#?}");
+
+        for secret in ["at-secret", "rt-secret", "cs-secret"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert!(
+            shown.contains("u@example.com") && shown.contains("ws-1"),
+            "{shown}"
         );
     }
 }
