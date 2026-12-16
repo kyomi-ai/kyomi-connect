@@ -23,13 +23,14 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::bigquery::{BIGQUERY_SCOPES, ServiceAccountKey, exchange_service_account_grant};
+use super::bigquery::{
+    BIGQUERY_SCOPES, ServiceAccountKey, exchange_service_account_grant, resolve_kyomi_oauth_token,
+};
 use super::google_adc::{
     self, AdcCacheKey, AdcEndpoints, Fresh, GoogleAccessToken, ResolvedAdc, cached_or_refresh,
 };
-use crate::oauth_refresh::{
-    TOKEN_EXPIRY_BUFFER_SECS, parse_token_expiry, refresh_bigquery_enterprise,
-};
+use crate::factory::UserContext;
+use crate::oauth_refresh::{TOKEN_EXPIRY_BUFFER_SECS, refresh_google_token, remaining_validity};
 use kyomi_connect_protocol::Error;
 
 /// Hands a provider a usable access token for each request.
@@ -52,7 +53,6 @@ enum Kind {
     ServiceAccount {
         key: ServiceAccountKey,
         cache_key: AdcCacheKey,
-        project_id: String,
     },
     /// An enterprise OAuth refresh token.
     EnterpriseOAuth {
@@ -79,31 +79,72 @@ impl std::fmt::Debug for TokenSource {
 }
 
 impl TokenSource {
-    /// `kyomi_oauth`: the user's token, supplied for this request.
-    pub(crate) fn kyomi_oauth(
-        client: reqwest::Client,
-        endpoints: AdcEndpoints,
-        token: String,
-    ) -> Self {
-        Self {
-            client,
-            endpoints,
-            kind: Kind::Supplied {
-                access: GoogleAccessToken::without_quota_project(token),
-                rejected: "Google rejected your Google sign-in token (it has expired or been revoked). Sign in with Google again, then try again.",
-            },
-        }
-    }
-
-    /// `enterprise_oauth`: renewable when the credentials hold a refresh token
-    /// and the connection holds the OAuth client; otherwise the token as given.
-    pub(crate) fn enterprise_oauth(
+    /// The source for the connection's `auth_mode` (`kyomi_oauth` when unset).
+    ///
+    /// # Errors
+    ///
+    /// An unknown mode, or the credentials that mode needs are missing or
+    /// unreadable.
+    pub(crate) fn for_connection(
         client: reqwest::Client,
         endpoints: AdcEndpoints,
         connection_config: &Value,
         credentials: &Value,
+        user_context: Option<&UserContext>,
+    ) -> Result<Self, Error> {
+        let auth_mode = connection_config
+            .get("auth_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("kyomi_oauth");
+        let kind = match auth_mode {
+            "kyomi_oauth" => Kind::Supplied {
+                access: GoogleAccessToken::without_quota_project(resolve_kyomi_oauth_token(
+                    user_context,
+                )?),
+                rejected: "Google rejected your Google sign-in token (it has expired or been revoked). Sign in with Google again, then try again.",
+            },
+            "enterprise_oauth" => {
+                let token = credentials
+                    .get("oauth_access_token")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::Provider(
+                            "BigQuery enterprise_oauth requires oauth_access_token in credentials"
+                                .into(),
+                        )
+                    })?
+                    .to_string();
+                Self::enterprise_kind(&endpoints, connection_config, credentials, token)
+            }
+            "service_account" => {
+                let key = ServiceAccountKey::from_connection_config(connection_config)?;
+                let cache_key = key.cache_key(&BIGQUERY_SCOPES.join(" "));
+                Kind::ServiceAccount { key, cache_key }
+            }
+            "adc" => Kind::Adc,
+            other => {
+                return Err(Error::Provider(format!(
+                    "Unknown BigQuery auth_mode: {other}"
+                )));
+            }
+        };
+        Ok(Self {
+            client,
+            endpoints,
+            kind,
+        })
+    }
+
+    /// `enterprise_oauth` is renewable when the credentials hold a refresh
+    /// token and the connection holds the OAuth client; otherwise the token is
+    /// used as given.
+    fn enterprise_kind(
+        endpoints: &AdcEndpoints,
+        connection_config: &Value,
+        credentials: &Value,
         token: String,
-    ) -> Self {
+    ) -> Kind {
         let text = |v: &Value, name: &str| {
             v.get(name)
                 .and_then(Value::as_str)
@@ -111,80 +152,25 @@ impl TokenSource {
                 .map(String::from)
         };
         let access = GoogleAccessToken::without_quota_project(token);
-        let renewable = (
+        let (Some(refresh_token), Some(client_id), Some(client_secret)) = (
             text(credentials, "oauth_refresh_token"),
             text(connection_config, "oauth_client_id"),
             text(connection_config, "oauth_client_secret"),
-        );
-        let (Some(refresh_token), Some(client_id), Some(client_secret)) = renewable else {
-            return Self {
-                client,
-                endpoints,
-                kind: Kind::Supplied {
-                    access,
-                    rejected: "Google rejected the enterprise OAuth access token (it has expired or been revoked), and this datasource has no refresh token and OAuth client to renew it. Reconnect the datasource's Google authorization.",
-                },
+        ) else {
+            return Kind::Supplied {
+                access,
+                rejected: "Google rejected the enterprise OAuth access token (it has expired or been revoked), and this datasource has no refresh token and OAuth client to renew it. Reconnect the datasource's Google authorization.",
             };
         };
-        let valid_for = credentials
-            .get("oauth_token_expiry")
-            .and_then(parse_token_expiry)
-            .and_then(|expiry| (expiry - chrono::Utc::now()).to_std().ok())
-            .and_then(|left| left.checked_sub(Duration::from_secs(TOKEN_EXPIRY_BUFFER_SECS as u64)))
-            .filter(|left| !left.is_zero());
-        let initial = valid_for.map(|left| (access, endpoints.clock().now() + left));
+        let initial = remaining_validity(credentials, TOKEN_EXPIRY_BUFFER_SECS)
+            .map(|left| (access, endpoints.clock().now() + left));
         let cache_key = AdcCacheKey::for_refresh_token(&refresh_token, &client_id);
-        Self {
-            client,
-            endpoints,
-            kind: Kind::EnterpriseOAuth {
-                refresh_token,
-                client_id,
-                client_secret,
-                cache_key,
-                initial: Mutex::new(initial),
-            },
-        }
-    }
-
-    /// `service_account`: tokens exchanged for the key in the connection.
-    /// Returns the source and the key's project, the billing-project default.
-    pub(crate) fn service_account(
-        client: reqwest::Client,
-        endpoints: AdcEndpoints,
-        connection_config: &Value,
-    ) -> Result<Self, Error> {
-        let key_json = connection_config
-            .get("service_account_json")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::Provider(
-                    "BigQuery service_account mode requires service_account_json in connection config"
-                        .into(),
-                )
-            })?;
-        let parsed: Value = serde_json::from_str(key_json)
-            .map_err(|e| Error::Provider(format!("Invalid service_account_json: {e}")))?;
-        let key = ServiceAccountKey::from_value(&parsed)?;
-        let project_id = key.project_id().unwrap_or("").to_string();
-        let cache_key = AdcCacheKey::for_service_account(key_json, &BIGQUERY_SCOPES.join(" "));
-        Ok(Self {
-            client,
-            endpoints,
-            kind: Kind::ServiceAccount {
-                key,
-                cache_key,
-                project_id,
-            },
-        })
-    }
-
-    /// `adc`: tokens from Application Default Credentials.
-    pub(crate) fn adc(client: reqwest::Client, endpoints: AdcEndpoints) -> Self {
-        Self {
-            client,
-            endpoints,
-            kind: Kind::Adc,
+        Kind::EnterpriseOAuth {
+            refresh_token,
+            client_id,
+            client_secret,
+            cache_key,
+            initial: Mutex::new(initial),
         }
     }
 
@@ -197,11 +183,7 @@ impl TokenSource {
                 credential_project: None,
             }),
             Kind::Adc => google_adc::resolve(&self.client, &self.endpoints).await,
-            Kind::ServiceAccount {
-                key,
-                cache_key,
-                project_id,
-            } => {
+            Kind::ServiceAccount { key, cache_key } => {
                 cached_or_refresh(cache_key.clone(), self.endpoints.clock(), || async {
                     let grant =
                         exchange_service_account_grant(&self.client, key, &self.endpoints).await?;
@@ -214,7 +196,7 @@ impl TokenSource {
                         token: grant.access_token,
                         expires_in,
                         quota_project: None,
-                        credential_project: Some(project_id.clone()).filter(|p| !p.is_empty()),
+                        credential_project: key.project_id().map(String::from),
                     })
                 })
                 .await
@@ -236,15 +218,12 @@ impl TokenSource {
                     });
                 }
                 cached_or_refresh(cache_key.clone(), self.endpoints.clock(), || async {
-                    let config = serde_json::json!({
-                        "oauth_client_id": client_id,
-                        "oauth_client_secret": client_secret,
-                    });
-                    let response = refresh_bigquery_enterprise(
+                    let response = refresh_google_token(
                         &self.client,
                         self.endpoints.token_url(),
                         refresh_token,
-                        &config,
+                        client_id,
+                        client_secret,
                     )
                     .await
                     .map_err(|e| {

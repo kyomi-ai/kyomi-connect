@@ -182,14 +182,16 @@ impl GoogleAccessToken {
     /// "login expired or revoked" error to show; for any other token there is
     /// no cache entry and the result is `None`.
     pub fn evict_rejected(&self) -> Option<Error> {
-        let key = self.cache_key.as_ref().filter(|k| k.is_adc())?;
-        evict(key, &self.token);
+        if !self.cache_key.as_ref().is_some_and(AdcCacheKey::is_adc) {
+            return None;
+        }
+        self.evict_cached();
         Some(login_expired_error())
     }
 
     /// Drop this token from the cache because Google rejected it (a newer
     /// cached token is kept). False when it has no cache entry (a token the
-    /// caller supplied), so asking again cannot give a different one.
+    /// caller supplied).
     pub(crate) fn evict_cached(&self) -> bool {
         match &self.cache_key {
             Some(key) => {
@@ -753,7 +755,7 @@ pub(crate) enum AdcCacheKey {
     File(String),
     /// The metadata server host.
     Metadata(String),
-    /// SHA-256 (hex) of a `service_account` connection's key JSON and scopes.
+    /// SHA-256 (hex) of a `service_account` key's email and private key, and the scopes.
     ServiceAccount(String),
     /// SHA-256 (hex) of an `enterprise_oauth` refresh token and client id.
     Refresh(String),
@@ -765,8 +767,12 @@ impl AdcCacheKey {
     }
 
     /// The cache entry of a `service_account` connection.
-    pub(crate) fn for_service_account(key_json: &str, scopes: &str) -> Self {
-        Self::ServiceAccount(hash_parts(&[key_json.as_bytes(), scopes.as_bytes()]))
+    pub(crate) fn for_service_account(client_email: &str, private_key: &str, scopes: &str) -> Self {
+        Self::ServiceAccount(hash_parts(&[
+            client_email.as_bytes(),
+            private_key.as_bytes(),
+            scopes.as_bytes(),
+        ]))
     }
 
     /// The cache entry of an `enterprise_oauth` connection's refresh token.

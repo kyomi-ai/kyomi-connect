@@ -2372,6 +2372,38 @@ async fn a_token_google_rejects_even_after_renewal_is_reported_once_per_mode() {
     );
     assert_eq!(google.rejections(), 2, "the request and its one retry");
     assert_eq!(token_requests(&google.server).await, 2);
+
+    // Neither rejected token stayed cached: the next query starts with a new
+    // one (and renews once more) instead of reusing the one Google refused.
+    run_query(&provider).await.expect_err("still rejected");
+    assert_eq!(token_requests(&google.server).await, 4);
+}
+
+#[tokio::test]
+async fn resolving_a_service_account_token_for_a_long_task_goes_through_the_cache() {
+    let google = ExpiringGoogle::start(3600).await;
+    let config = service_account_config();
+    let endpoints = endpoints(&google.server);
+
+    let first = crate::providers::bigquery::resolve_google_access_with(
+        &config,
+        &json!({}),
+        None,
+        &endpoints,
+    )
+    .await
+    .expect("first");
+    let second = crate::providers::bigquery::resolve_google_access_with(
+        &config,
+        &json!({}),
+        None,
+        &endpoints,
+    )
+    .await
+    .expect("second");
+
+    assert_eq!(first.token, second.token);
+    assert_eq!(token_requests(&google.server).await, 1);
 }
 
 #[tokio::test]

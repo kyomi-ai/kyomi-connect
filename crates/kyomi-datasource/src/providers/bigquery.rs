@@ -193,6 +193,10 @@ impl RequestAuth {
                 .map_err(SendFailure::Token)?
         {
             response = build(&renewed).send().await.map_err(SendFailure::Http)?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                // Not worth keeping: the next request should get a new one.
+                renewed.evict_cached();
+            }
             sent_with = renewed;
         }
         Ok(AuthedResponse {
@@ -311,47 +315,13 @@ impl BigQueryProvider {
 
         let client = crate::http_client()?;
 
-        let source = match auth_mode {
-            "kyomi_oauth" => {
-                let token = resolve_kyomi_oauth_token(user_context)?;
-                tracing::info!("BigQuery: Using Kyomi OAuth token");
-                TokenSource::kyomi_oauth(client.clone(), endpoints.clone(), token)
-            }
-            "enterprise_oauth" => {
-                let token = credentials
-                    .get("oauth_access_token")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        Error::Provider(
-                            "BigQuery enterprise_oauth requires oauth_access_token in credentials"
-                                .into(),
-                        )
-                    })?
-                    .to_string();
-                tracing::info!("BigQuery: Using enterprise OAuth token");
-                TokenSource::enterprise_oauth(
-                    client.clone(),
-                    endpoints.clone(),
-                    connection_config,
-                    credentials,
-                    token,
-                )
-            }
-            "service_account" => {
-                tracing::info!("BigQuery: Using service account JWT");
-                TokenSource::service_account(client.clone(), endpoints.clone(), connection_config)?
-            }
-            "adc" => {
-                tracing::info!("BigQuery: Using Application Default Credentials");
-                TokenSource::adc(client.clone(), endpoints.clone())
-            }
-            other => {
-                return Err(Error::Provider(format!(
-                    "Unknown BigQuery auth_mode: {other}"
-                )));
-            }
-        };
+        let source = TokenSource::for_connection(
+            client.clone(),
+            endpoints.clone(),
+            connection_config,
+            credentials,
+            user_context,
+        )?;
         // Get the first token now so a bad credential fails at creation, and
         // to learn the credential's own project.
         let sa_project_id = source.access().await?.credential_project;
@@ -1425,7 +1395,9 @@ impl DatasourceProvider for BigQueryProvider {
 /// Extract the Google OAuth access token from the user context.
 ///
 /// The token lives at `oauth_data.google_oauth_tokens.access_token`.
-fn resolve_kyomi_oauth_token(user_context: Option<&UserContext>) -> Result<String, Error> {
+pub(crate) fn resolve_kyomi_oauth_token(
+    user_context: Option<&UserContext>,
+) -> Result<String, Error> {
     let ctx = user_context.ok_or_else(|| {
         Error::Provider("BigQuery kyomi_oauth mode requires user context with OAuth data".into())
     })?;
@@ -1460,38 +1432,11 @@ pub async fn resolve_access_token(
     credentials: &Value,
     user_context: Option<&UserContext>,
 ) -> Result<String, Error> {
-    let auth_mode = connection_config
-        .get("auth_mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("kyomi_oauth");
-
-    let client = crate::http_client()?;
-
-    match auth_mode {
-        "kyomi_oauth" => resolve_kyomi_oauth_token(user_context),
-        "enterprise_oauth" => credentials
-            .get("oauth_access_token")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .ok_or_else(|| {
-                Error::Provider(
-                    "BigQuery enterprise_oauth requires oauth_access_token in credentials".into(),
-                )
-            }),
-        "service_account" => {
-            let (token, _project_id) =
-                exchange_service_account_jwt(&client, connection_config).await?;
-            Ok(token)
-        }
-        "adc" => {
-            let resolved = google_adc::resolve(&client, &AdcEndpoints::google()).await?;
-            Ok(resolved.access.token)
-        }
-        other => Err(Error::Provider(format!(
-            "Unknown BigQuery auth_mode: {other}"
-        ))),
-    }
+    Ok(
+        resolve_google_access(connection_config, credentials, user_context)
+            .await?
+            .token,
+    )
 }
 
 /// Resolve a BigQuery access token together with the quota project to send
@@ -1523,14 +1468,14 @@ pub(crate) async fn resolve_google_access_with(
     user_context: Option<&UserContext>,
     endpoints: &AdcEndpoints,
 ) -> Result<GoogleAccessToken, Error> {
-    let is_adc = connection_config.get("auth_mode").and_then(|v| v.as_str()) == Some("adc");
-    if is_adc {
-        let client = crate::http_client()?;
-        let resolved = google_adc::resolve(&client, endpoints).await?;
-        return Ok(resolved.access);
-    }
-    let token = resolve_access_token(connection_config, credentials, user_context).await?;
-    Ok(GoogleAccessToken::without_quota_project(token))
+    let source = TokenSource::for_connection(
+        crate::http_client()?,
+        endpoints.clone(),
+        connection_config,
+        credentials,
+        user_context,
+    )?;
+    Ok(source.access().await?.access)
 }
 
 /// A parsed GCP service account key. Only the fields Kyomi uses are read; in
@@ -1575,6 +1520,30 @@ impl ServiceAccountKey {
             private_key: private_key.to_string(),
             project_id: Some(project_id).filter(|p| !p.is_empty()),
         })
+    }
+
+    /// Read the key from a connection's `service_account_json`.
+    pub(crate) fn from_connection_config(connection_config: &Value) -> Result<Self, Error> {
+        let sa_json_str = connection_config
+            .get("service_account_json")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                Error::Provider(
+                    "BigQuery service_account mode requires service_account_json in connection config"
+                        .into(),
+                )
+            })?;
+
+        let sa_json: Value = serde_json::from_str(sa_json_str)
+            .map_err(|e| Error::Provider(format!("Invalid service_account_json: {e}")))?;
+
+        Self::from_value(&sa_json)
+    }
+
+    /// The token cache entry for this key's access tokens: a hash of the key
+    /// and the scopes, never the key itself.
+    pub(crate) fn cache_key(&self, scopes: &str) -> google_adc::AdcCacheKey {
+        google_adc::AdcCacheKey::for_service_account(&self.client_email, &self.private_key, scopes)
     }
 
     /// The key's `project_id`, when it has one.
@@ -1628,20 +1597,7 @@ pub(crate) async fn exchange_service_account_jwt_with(
     connection_config: &Value,
     endpoints: &AdcEndpoints,
 ) -> Result<(String, String), Error> {
-    let sa_json_str = connection_config
-        .get("service_account_json")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            Error::Provider(
-                "BigQuery service_account mode requires service_account_json in connection config"
-                    .into(),
-            )
-        })?;
-
-    let sa_json: Value = serde_json::from_str(sa_json_str)
-        .map_err(|e| Error::Provider(format!("Invalid service_account_json: {e}")))?;
-
-    let key = ServiceAccountKey::from_value(&sa_json)?;
+    let key = ServiceAccountKey::from_connection_config(connection_config)?;
     let project_id = key.project_id().unwrap_or("").to_string();
 
     let grant = exchange_service_account_grant(client, &key, endpoints).await?;
