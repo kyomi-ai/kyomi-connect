@@ -106,11 +106,7 @@ impl SshTunnel {
         target_host: &str,
         target_port: u16,
     ) -> kyomi_connect_protocol::Result<Self> {
-        let ssh_port = if cfg.port == 0 {
-            DEFAULT_SSH_PORT
-        } else {
-            cfg.port
-        };
+        let ssh_port = effective_port(cfg.port);
 
         tracing::info!(
             ssh_host = cfg.host.as_str(),
@@ -124,7 +120,6 @@ impl SshTunnel {
         let private_key = Self::parse_private_key(&cfg.private_key, cfg.passphrase.as_deref())?;
 
         // Connect to the SSH server
-        let config = Arc::new(russh::client::Config::default());
         let presented = PresentedHostKey::default();
         let handler = TunnelClientHandler {
             policy: HostKeyPolicy::Pinned(cfg.host_fingerprint.clone()),
@@ -132,19 +127,15 @@ impl SshTunnel {
         };
 
         let addr = format!("{}:{ssh_port}", cfg.host);
-        let mut handle = tokio::time::timeout(
+        let mut handle = connect_client(
+            russh::client::Config::default(),
+            &addr,
+            handler,
             crate::DATASOURCE_TIMEOUT_CONNECT,
-            russh::client::connect(config, &addr, handler),
         )
-        .await
-        .map_err(|_| {
-            Error::Internal(format!(
-                "SSH connection to {addr} timed out after {}s",
-                crate::DATASOURCE_TIMEOUT_CONNECT.as_secs()
-            ))
-        })?
-        .map_err(|e| match presented.get() {
-            Some(actual) if !fingerprint_matches(&cfg.host_fingerprint, &actual) => {
+        .await?
+        .map_err(|e| match presented.info() {
+            Some(actual) if !fingerprint_matches(&cfg.host_fingerprint, &actual.fingerprint) => {
                 host_key_changed_error(&addr, &cfg.host_fingerprint, &actual)
             }
             _ => Error::Internal(format!("SSH connection to {addr} failed: {e}")),
@@ -605,19 +596,16 @@ enum HostKeyPolicy {
 /// between the handler (which russh owns) and the code that started the
 /// connection.
 #[derive(Clone, Default)]
-struct PresentedHostKey(Arc<std::sync::Mutex<Option<HostKeyInfo>>>);
+struct PresentedHostKey(Arc<std::sync::OnceLock<HostKeyInfo>>);
 
 impl PresentedHostKey {
     fn set(&self, info: HostKeyInfo) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+        // A connection presents one host key; a second call cannot happen.
+        self.0.set(info).ok();
     }
 
     fn info(&self) -> Option<HostKeyInfo> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    fn get(&self) -> Option<String> {
-        self.info().map(|i| i.fingerprint)
+        self.0.get().cloned()
     }
 }
 
@@ -687,13 +675,45 @@ pub struct HostKeyInfo {
 }
 
 /// Error for a bastion whose host key differs from the pinned fingerprint.
-fn host_key_changed_error(addr: &str, expected: &str, actual: &str) -> Error {
+fn host_key_changed_error(addr: &str, expected: &str, actual: &HostKeyInfo) -> Error {
     Error::Provider(format!(
-        "SSH host key changed for {addr}: expected {}, but the server presented {actual}. \
-         If the bastion was rebuilt or its key rotated, confirm the new host key in the \
+        "SSH host key changed for {addr}: expected {}, but the server presented {} ({}). \
+         If the bastion was rebuilt or its key rotated, or the pinned fingerprint came from \
+         a different host key of the same server, fetch and confirm the host key again in the \
          datasource settings; otherwise someone may be impersonating the bastion.",
-        expected.trim()
+        expected.trim(),
+        actual.fingerprint,
+        actual.key_type
     ))
+}
+
+/// The port to dial: `0` means the SSH default.
+fn effective_port(port: u16) -> u16 {
+    if port == 0 { DEFAULT_SSH_PORT } else { port }
+}
+
+/// Open an SSH connection, giving up after `timeout`.
+///
+/// The outer error is the timeout; the inner result is russh's own outcome
+/// (including a refused host key).
+async fn connect_client(
+    config: russh::client::Config,
+    addr: &str,
+    handler: TunnelClientHandler,
+    timeout: std::time::Duration,
+) -> kyomi_connect_protocol::Result<Result<russh::client::Handle<TunnelClientHandler>, russh::Error>>
+{
+    tokio::time::timeout(
+        timeout,
+        russh::client::connect(Arc::new(config), addr, handler),
+    )
+    .await
+    .map_err(|_| {
+        Error::Internal(format!(
+            "SSH connection to {addr} timed out after {}s",
+            timeout.as_secs()
+        ))
+    })
 }
 
 /// Read the host key a bastion presents, without authenticating or sending
@@ -708,27 +728,31 @@ fn host_key_changed_error(addr: &str, expected: &str, actual: &str) -> Error {
 /// Returns an error if the bastion cannot be reached, the connection times
 /// out, or it presents no usable host key (for example a host certificate).
 pub async fn fetch_host_key(host: &str, port: u16) -> kyomi_connect_protocol::Result<HostKeyInfo> {
+    fetch_host_key_within(host, port, crate::DATASOURCE_TIMEOUT_CONNECT).await
+}
+
+async fn fetch_host_key_within(
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> kyomi_connect_protocol::Result<HostKeyInfo> {
     if host.is_empty() {
         return Err(Error::Provider("SSH tunnel requires ssh_host".into()));
     }
-    let port = if port == 0 { DEFAULT_SSH_PORT } else { port };
-    let addr = format!("{host}:{port}");
+    let addr = format!("{host}:{}", effective_port(port));
     let presented = PresentedHostKey::default();
     let handler = TunnelClientHandler {
         policy: HostKeyPolicy::Capture,
         presented: presented.clone(),
     };
-    let result = tokio::time::timeout(
-        crate::DATASOURCE_TIMEOUT_CONNECT,
-        russh::client::connect(Arc::new(russh::client::Config::default()), &addr, handler),
-    )
-    .await
-    .map_err(|_| {
-        Error::Internal(format!(
-            "SSH connection to {addr} timed out after {}s",
-            crate::DATASOURCE_TIMEOUT_CONNECT.as_secs()
-        ))
-    })?;
+    // russh runs the session in a task of its own that the timeout does not
+    // stop, so a server that stalls mid-handshake would keep it and its socket
+    // alive. This connection is short-lived, so an inactivity timeout ends it.
+    let config = russh::client::Config {
+        inactivity_timeout: Some(timeout),
+        ..Default::default()
+    };
+    let result = connect_client(config, &addr, handler, timeout).await?;
     // The handler always refuses the key, so a successful connect is not
     // possible; whether the key arrived is what matters.
     match presented.info() {
@@ -902,11 +926,17 @@ impl SshTunnelConfig {
             _ => return Some(Err(Error::Provider("SSH tunnel requires ssh_host".into()))),
         };
 
-        let port = config
-            .get("ssh_port")
-            .and_then(|v| v.as_u64())
-            .map(|p| p as u16)
-            .unwrap_or(DEFAULT_SSH_PORT);
+        let port = match config.get("ssh_port").and_then(|v| v.as_u64()) {
+            Some(p) => match u16::try_from(p) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Some(Err(Error::Provider(format!(
+                        "ssh_port {p} is not a valid port"
+                    ))));
+                }
+            },
+            None => DEFAULT_SSH_PORT,
+        };
 
         let username = match config.get("ssh_username").and_then(|v| v.as_str()) {
             Some(u) if !u.is_empty() => u.to_string(),
@@ -1869,7 +1899,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         assert!(
             message.contains("SSH host key changed for 127.0.0.1:")
                 && message.contains(&format!("expected {wrong}"))
-                && message.contains(&format!("presented {fingerprint}")),
+                && message.contains(&format!("presented {fingerprint} (ssh-ed25519)")),
             "got: {message}"
         );
         server.abort();
@@ -1910,6 +1940,44 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             .await
             .expect("the confirmed fingerprint must connect");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_host_key_closes_a_connection_that_stalls_mid_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Sends its banner, then never completes key exchange. It reports
+        // whether the client closed the socket.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"SSH-2.0-stall\r\n").await.unwrap();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let err = fetch_host_key_within("127.0.0.1", port, std::time::Duration::from_millis(500))
+            .await
+            .expect_err("a stalled handshake must fail");
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("the client must close the stalled connection")
+            .unwrap();
+    }
+
+    #[test]
+    fn ssh_port_out_of_range_is_refused() {
+        let mut config = base_config();
+        config["ssh_port"] = serde_json::json!(65558);
+        let err = SshTunnelConfig::from_connection_config(&config)
+            .expect("ssh enabled")
+            .expect_err("a port that does not fit u16 must be refused");
+        assert!(err.to_string().contains("65558"), "got: {err}");
     }
 
     #[tokio::test]
