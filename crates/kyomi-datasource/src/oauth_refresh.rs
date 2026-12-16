@@ -133,9 +133,6 @@ pub async fn ensure_valid_oauth_credentials(
 // Token expiry helpers
 // ---------------------------------------------------------------------------
 
-/// Google's OAuth2 token endpoint, where a BigQuery enterprise token refresh posts.
-const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-
 /// Buffer in seconds before actual expiry when we consider the token expired.
 pub(crate) const TOKEN_EXPIRY_BUFFER_SECS: i64 = 300;
 
@@ -267,24 +264,6 @@ async fn refresh_bigquery_enterprise(
             )
         })?;
 
-    refresh_google_token(
-        client,
-        GOOGLE_OAUTH_TOKEN_URL,
-        refresh_token,
-        client_id,
-        client_secret,
-    )
-    .await
-}
-
-/// Post a Google refresh-token grant for an OAuth client to `token_url`.
-pub(crate) async fn refresh_google_token(
-    client: &reqwest::Client,
-    token_url: &str,
-    refresh_token: &str,
-    client_id: &str,
-    client_secret: &str,
-) -> Result<Value, Error> {
     let params = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
@@ -292,7 +271,7 @@ pub(crate) async fn refresh_google_token(
         ("client_secret", client_secret),
     ];
 
-    post_token_request(client, token_url, &params).await
+    post_token_request(client, "https://oauth2.googleapis.com/token", &params).await
 }
 
 /// Refresh a Snowflake OAuth token.

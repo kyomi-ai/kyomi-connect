@@ -19,7 +19,6 @@
 //! [`TokenSource::rejected_error`], which names the cause for that mode.
 
 use std::sync::Mutex;
-use std::time::Duration;
 
 use serde_json::Value;
 
@@ -27,10 +26,11 @@ use super::bigquery::{
     BIGQUERY_SCOPES, ServiceAccountKey, exchange_service_account_grant, resolve_kyomi_oauth_token,
 };
 use super::google_adc::{
-    self, AdcCacheKey, AdcEndpoints, Fresh, GoogleAccessToken, ResolvedAdc, cached_or_refresh,
+    self, AdcCacheKey, AdcEndpoints, Fresh, GoogleAccessToken, GrantError, ResolvedAdc,
+    cached_or_refresh, post_token_form,
 };
 use crate::factory::UserContext;
-use crate::oauth_refresh::{TOKEN_EXPIRY_BUFFER_SECS, refresh_google_token, remaining_validity};
+use crate::oauth_refresh::{TOKEN_EXPIRY_BUFFER_SECS, remaining_validity};
 use kyomi_connect_protocol::Error;
 
 /// Hands a provider a usable access token for each request.
@@ -218,41 +218,25 @@ impl TokenSource {
                     });
                 }
                 cached_or_refresh(cache_key.clone(), self.endpoints.clock(), || async {
-                    let response = refresh_google_token(
+                    let grant = post_token_form(
                         &self.client,
                         self.endpoints.token_url(),
-                        refresh_token,
-                        client_id,
-                        client_secret,
+                        &[
+                            ("grant_type", "refresh_token"),
+                            ("refresh_token", refresh_token),
+                            ("client_id", client_id),
+                            ("client_secret", client_secret),
+                        ],
                     )
                     .await
-                    .map_err(|e| {
-                        Error::Provider(format!(
-                            "Could not renew the enterprise OAuth access token: {e}. Reconnect the datasource's Google authorization if this keeps happening."
-                        ))
+                    .map_err(enterprise_renewal_error)?;
+                    let expires_in = grant.expires_in.ok_or_else(|| {
+                        Error::Provider(
+                            "Google's enterprise OAuth refresh response had no expires_in".into(),
+                        )
                     })?;
-                    let token = response
-                        .get("access_token")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            Error::Provider(
-                                "Google's enterprise OAuth refresh response had no access_token"
-                                    .into(),
-                            )
-                        })?
-                        .to_string();
-                    let expires_in = response
-                        .get("expires_in")
-                        .and_then(Value::as_u64)
-                        .map(Duration::from_secs)
-                        .ok_or_else(|| {
-                            Error::Provider(
-                                "Google's enterprise OAuth refresh response had no expires_in"
-                                    .into(),
-                            )
-                        })?;
                     Ok(Fresh {
-                        token,
+                        token: grant.access_token,
                         expires_in,
                         quota_project: None,
                         credential_project: None,
@@ -294,7 +278,7 @@ impl TokenSource {
             Kind::Supplied { rejected, .. } => Error::Provider((*rejected).to_string()),
             Kind::Adc => google_adc::login_expired_error(),
             Kind::ServiceAccount { .. } => Error::Provider(
-                "Google rejected the service account's access token even after a new one was issued. Check that the service account is enabled and has access to BigQuery."
+                "Google rejected the service account's access token even after the token was renewed. Check that the service account is enabled and has access to BigQuery."
                     .into(),
             ),
             Kind::EnterpriseOAuth { .. } => Error::Provider(
@@ -303,4 +287,22 @@ impl TokenSource {
             ),
         }
     }
+}
+
+/// The error for a failed enterprise OAuth refresh, naming what Google said.
+fn enterprise_renewal_error(error: GrantError) -> Error {
+    let cause = match error {
+        GrantError::Timeout => "the request timed out".to_string(),
+        GrantError::Network(e) => format!("Google could not be reached: {e}"),
+        GrantError::Unreadable(e) => format!("Google's response could not be read: {e}"),
+        GrantError::MissingToken => "Google's response had no access_token".to_string(),
+        GrantError::Rejected { error, description } => format!(
+            "Google rejected the refresh ({}){}",
+            error.as_deref().unwrap_or("no error code"),
+            description.map(|d| format!(": {d}")).unwrap_or_default()
+        ),
+    };
+    Error::Provider(format!(
+        "Could not renew the enterprise OAuth access token: {cause}. Reconnect the datasource's Google authorization if this keeps happening."
+    ))
 }

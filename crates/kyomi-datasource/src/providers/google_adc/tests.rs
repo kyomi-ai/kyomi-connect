@@ -2366,7 +2366,7 @@ async fn a_token_google_rejects_even_after_renewal_is_reported_once_per_mode() {
     let err = run_query(&provider).await.expect_err("rejected");
 
     assert!(
-        message(&err).contains("service account's access token even after a new one"),
+        message(&err).contains("service account's access token even after the token was renewed"),
         "{}",
         message(&err)
     );
