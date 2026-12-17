@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "kyomi-datasource"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "arrow",
  "arrow-flight",

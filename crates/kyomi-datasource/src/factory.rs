@@ -20,6 +20,7 @@
 //! ## Phase 6E Providers (REST/OAuth-based)
 //! - BigQuery — via REST API (3 auth modes: kyomi_oauth, enterprise_oauth, service_account)
 
+use crate::net_policy::NetworkPolicy;
 use kyomi_connect_protocol::DatasourceType;
 
 use crate::provider::DatasourceProvider;
@@ -161,9 +162,34 @@ pub async fn create_provider(
     ds_type: &DatasourceType,
     connection_config: &serde_json::Value,
     credentials: &serde_json::Value,
+    user_context: Option<&UserContext>,
+) -> kyomi_connect_protocol::Result<Box<dyn DatasourceProvider>> {
+    create_provider_with_network(
+        ds_type,
+        connection_config,
+        credentials,
+        user_context,
+        &NetworkPolicy::unrestricted(),
+    )
+    .await
+}
+
+/// Like [`create_provider`], but every host a user typed is reached only at an
+/// address `network` accepts: the SQL, HTTP, gRPC and SSH-bastion providers
+/// resolve it, check it and connect to that checked address (see
+/// [`NetworkPolicy`]). BigQuery's endpoints are fixed and not affected.
+///
+/// # Errors
+///
+/// As [`create_provider`], plus the policy's refusal.
+pub async fn create_provider_with_network(
+    ds_type: &DatasourceType,
+    connection_config: &serde_json::Value,
+    credentials: &serde_json::Value,
     #[cfg_attr(not(feature = "bigquery"), allow(unused_variables))] user_context: Option<
         &UserContext,
     >,
+    network: &NetworkPolicy,
 ) -> kyomi_connect_protocol::Result<Box<dyn DatasourceProvider>> {
     // Resolve shared credentials before passing to provider constructors.
     #[cfg(any(
@@ -193,12 +219,17 @@ pub async fn create_provider(
         feature = "bigquery",
         feature = "flaredb"
     )))]
-    let _ = (connection_config, credentials);
+    let _ = (connection_config, credentials, network);
 
     match ds_type {
         #[cfg(feature = "postgres")]
         DatasourceType::Postgres => {
-            let provider = PostgresProvider::new(connection_config, &resolved_credentials).await?;
+            let provider = PostgresProvider::new_with_network(
+                connection_config,
+                &resolved_credentials,
+                network,
+            )
+            .await?;
             Ok(Box::new(provider))
         }
         #[cfg(not(feature = "postgres"))]
@@ -208,7 +239,9 @@ pub async fn create_provider(
 
         #[cfg(feature = "mysql")]
         DatasourceType::MySQL => {
-            let provider = MySqlProvider::new(connection_config, &resolved_credentials).await?;
+            let provider =
+                MySqlProvider::new_with_network(connection_config, &resolved_credentials, network)
+                    .await?;
             Ok(Box::new(provider))
         }
         #[cfg(not(feature = "mysql"))]
@@ -218,7 +251,12 @@ pub async fn create_provider(
 
         #[cfg(feature = "redshift")]
         DatasourceType::Redshift => {
-            let provider = RedshiftProvider::new(connection_config, &resolved_credentials).await?;
+            let provider = RedshiftProvider::new_with_network(
+                connection_config,
+                &resolved_credentials,
+                network,
+            )
+            .await?;
             Ok(Box::new(provider))
         }
         #[cfg(not(feature = "redshift"))]
@@ -228,14 +266,22 @@ pub async fn create_provider(
 
         #[cfg(feature = "datafusion-providers")]
         DatasourceType::ClickHouse => {
-            let provider =
-                DataFusionClickHouseProvider::new(connection_config, &resolved_credentials).await?;
+            let provider = DataFusionClickHouseProvider::new_with_network(
+                connection_config,
+                &resolved_credentials,
+                network,
+            )
+            .await?;
             Ok(Box::new(provider))
         }
         #[cfg(all(feature = "clickhouse", not(feature = "datafusion-providers")))]
         DatasourceType::ClickHouse => {
-            let provider =
-                ClickHouseProvider::new(connection_config, &resolved_credentials).await?;
+            let provider = ClickHouseProvider::new_with_network(
+                connection_config,
+                &resolved_credentials,
+                network,
+            )
+            .await?;
             Ok(Box::new(provider))
         }
         #[cfg(not(any(feature = "clickhouse", feature = "datafusion-providers")))]
@@ -246,7 +292,12 @@ pub async fn create_provider(
 
         #[cfg(feature = "snowflake")]
         DatasourceType::Snowflake => {
-            let provider = SnowflakeProvider::new(connection_config, &resolved_credentials).await?;
+            let provider = SnowflakeProvider::new_with_network(
+                connection_config,
+                &resolved_credentials,
+                network,
+            )
+            .await?;
             Ok(Box::new(provider))
         }
         #[cfg(not(feature = "snowflake"))]
@@ -256,8 +307,12 @@ pub async fn create_provider(
 
         #[cfg(feature = "databricks")]
         DatasourceType::Databricks => {
-            let provider =
-                DatabricksProvider::new(connection_config, &resolved_credentials).await?;
+            let provider = DatabricksProvider::new_with_network(
+                connection_config,
+                &resolved_credentials,
+                network,
+            )
+            .await?;
             Ok(Box::new(provider))
         }
         #[cfg(not(feature = "databricks"))]
@@ -267,7 +322,12 @@ pub async fn create_provider(
 
         #[cfg(feature = "sqlserver")]
         DatasourceType::SqlServer => {
-            let provider = SqlServerProvider::new(connection_config, &resolved_credentials).await?;
+            let provider = SqlServerProvider::new_with_network(
+                connection_config,
+                &resolved_credentials,
+                network,
+            )
+            .await?;
             Ok(Box::new(provider))
         }
         #[cfg(not(feature = "sqlserver"))]
@@ -277,7 +337,12 @@ pub async fn create_provider(
 
         #[cfg(feature = "synapse")]
         DatasourceType::Synapse => {
-            let provider = SynapseProvider::new(connection_config, &resolved_credentials).await?;
+            let provider = SynapseProvider::new_with_network(
+                connection_config,
+                &resolved_credentials,
+                network,
+            )
+            .await?;
             Ok(Box::new(provider))
         }
         #[cfg(not(feature = "synapse"))]
@@ -299,7 +364,12 @@ pub async fn create_provider(
 
         #[cfg(feature = "flaredb")]
         DatasourceType::FlareDb => {
-            let provider = FlareDbProvider::new(connection_config, &resolved_credentials).await?;
+            let provider = FlareDbProvider::new_with_network(
+                connection_config,
+                &resolved_credentials,
+                network,
+            )
+            .await?;
             Ok(Box::new(provider))
         }
         #[cfg(not(feature = "flaredb"))]
@@ -307,6 +377,88 @@ pub async fn create_provider(
             "FlareDB provider is not enabled (feature 'flaredb')".into(),
         )),
     }
+}
+
+/// Check the hosts Kyomi would dial for this datasource against `network`,
+/// without connecting: for a save path, so a refused host is rejected when it is
+/// typed and not only when it is first used. With an SSH tunnel Kyomi dials the
+/// bastion (the database is dialled from the bastion's network); otherwise it dials
+/// the database host. BigQuery's endpoints are fixed. An unrestricted policy
+/// accepts everything.
+///
+/// # Errors
+///
+/// The policy's refusal, or a lookup failure.
+pub async fn check_datasource_hosts(
+    ds_type: &DatasourceType,
+    connection_config: &serde_json::Value,
+    network: &NetworkPolicy,
+) -> kyomi_connect_protocol::Result<()> {
+    if !network.is_restricted() {
+        return Ok(());
+    }
+    let port = connection_config
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(0); // no port in config: any numeric port checks the same resolved addresses
+    #[cfg(feature = "ssh")]
+    if matches!(
+        ds_type,
+        DatasourceType::Postgres
+            | DatasourceType::MySQL
+            | DatasourceType::Redshift
+            | DatasourceType::ClickHouse
+            | DatasourceType::SqlServer
+            | DatasourceType::Synapse
+    ) {
+        match crate::ssh_tunnel::SshTunnelConfig::from_connection_config(connection_config) {
+            Some(Ok(ssh)) => return network.check_host(&ssh.host, ssh.port).await,
+            Some(Err(e)) => return Err(e),
+            None => {}
+        }
+    }
+    let text = |key: &str| connection_config.get(key).and_then(|v| v.as_str());
+    let (host, port) = match ds_type {
+        DatasourceType::Postgres
+        | DatasourceType::MySQL
+        | DatasourceType::ClickHouse
+        | DatasourceType::SqlServer
+        | DatasourceType::FlareDb => (text("host").unwrap_or("localhost").to_string(), port),
+        DatasourceType::Redshift => match text("host") {
+            Some(host) => (host.to_string(), port),
+            None => return Ok(()), // the provider reports the missing host itself
+        },
+        DatasourceType::Synapse => match text("server") {
+            Some(host) => (host.to_string(), 0),
+            None => return Ok(()),
+        },
+        DatasourceType::Databricks => match text("server_hostname") {
+            // Judge where the request URL really goes, as the provider does.
+            Some(host) => {
+                return network
+                    .pin_http_url(reqwest::Client::builder(), &format!("https://{host}"))
+                    .await
+                    .map(|_| ());
+            }
+            None => return Ok(()),
+        },
+        DatasourceType::Snowflake => match text("account") {
+            // Judge where the request URL really goes, as the provider does.
+            Some(account) => {
+                return network
+                    .pin_http_url(
+                        reqwest::Client::builder(),
+                        &format!("https://{account}.snowflakecomputing.com"),
+                    )
+                    .await
+                    .map(|_| ());
+            }
+            None => return Ok(()),
+        },
+        DatasourceType::BigQuery => return Ok(()),
+    };
+    network.check_host(&host, port).await
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +568,285 @@ mod tests {
             err_msg.contains("oauth_access_token"),
             "Error should mention missing oauth_access_token, got: {err_msg}"
         );
+    }
+
+    // -- Network policy (KYO-1027) ------------------------------------------------
+
+    /// Accepts only addresses outside the private ranges, like the embedder's rule.
+    fn public_only(ip: std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                !(v4.is_private() || v4.is_loopback() || v4.is_link_local())
+            }
+            std::net::IpAddr::V6(v6) => !v6.is_loopback(),
+        }
+    }
+
+    /// Resolves every name to one private address.
+    struct ResolvesInside;
+
+    #[async_trait::async_trait]
+    impl crate::net_policy::Resolver for ResolvesInside {
+        async fn resolve(
+            &self,
+            _host: &str,
+            port: u16,
+        ) -> std::io::Result<Vec<std::net::SocketAddr>> {
+            Ok(vec![std::net::SocketAddr::from(([10, 1, 2, 3], port))])
+        }
+    }
+
+    /// One datasource per provider that dials a host the user typed, each pointed
+    /// at `host`.
+    fn user_host_datasources(
+        host: &str,
+        port: u16,
+    ) -> Vec<(DatasourceType, serde_json::Value, serde_json::Value)> {
+        let sql_creds = serde_json::json!({"username": "u", "password": "p"});
+        let mut out = Vec::new();
+        #[cfg(feature = "postgres")]
+        out.push((
+            DatasourceType::Postgres,
+            serde_json::json!({"host": host, "port": port, "database": "d", "ssl_mode": "disable"}),
+            sql_creds.clone(),
+        ));
+        #[cfg(feature = "mysql")]
+        out.push((
+            DatasourceType::MySQL,
+            serde_json::json!({"host": host, "port": port, "database": "d", "ssl_mode": "disabled"}),
+            sql_creds.clone(),
+        ));
+        #[cfg(feature = "redshift")]
+        out.push((
+            DatasourceType::Redshift,
+            serde_json::json!({"host": host, "port": port, "database": "d", "ssl_mode": "disable"}),
+            sql_creds.clone(),
+        ));
+        #[cfg(any(feature = "clickhouse", feature = "datafusion-providers"))]
+        out.push((
+            DatasourceType::ClickHouse,
+            serde_json::json!({"host": host, "port": port}),
+            sql_creds.clone(),
+        ));
+        #[cfg(feature = "sqlserver")]
+        out.push((
+            DatasourceType::SqlServer,
+            serde_json::json!({"host": host, "port": port, "database": "d"}),
+            sql_creds.clone(),
+        ));
+        #[cfg(feature = "synapse")]
+        out.push((
+            DatasourceType::Synapse,
+            serde_json::json!({"server": host, "database": "d"}),
+            sql_creds.clone(),
+        ));
+        #[cfg(feature = "flaredb")]
+        out.push((
+            DatasourceType::FlareDb,
+            serde_json::json!({"host": host, "port": port}),
+            serde_json::json!({}),
+        ));
+        #[cfg(feature = "databricks")]
+        out.push((
+            DatasourceType::Databricks,
+            serde_json::json!({"server_hostname": host, "http_path": "/sql/1.0/warehouses/abc"}),
+            serde_json::json!({"access_token": "t"}),
+        ));
+        #[cfg(feature = "snowflake")]
+        out.push((
+            DatasourceType::Snowflake,
+            // A configured value that bends the URL toward `host`.
+            serde_json::json!({"account": format!("{host}:{port}/x#")}),
+            serde_json::json!({"oauth_access_token": "t"}),
+        ));
+        out
+    }
+
+    #[tokio::test]
+    async fn every_user_host_provider_refuses_a_private_literal_without_dialling_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let policy = NetworkPolicy::restricted(public_only);
+        for (ds_type, config, creds) in user_host_datasources("127.0.0.1", port) {
+            let result =
+                create_provider_with_network(&ds_type, &config, &creds, None, &policy).await;
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("{ds_type} must refuse 127.0.0.1"));
+            assert_eq!(
+                err.to_string(),
+                crate::net_policy::ADDRESS_REFUSED,
+                "{ds_type}"
+            );
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
+                .await
+                .is_err(),
+            "a refused host must not be dialled"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_user_host_provider_refuses_a_name_that_resolves_inside() {
+        let policy = NetworkPolicy::restricted(public_only)
+            .with_resolver(std::sync::Arc::new(ResolvesInside));
+        for (ds_type, config, creds) in user_host_datasources("db.example.com", 5432) {
+            let result =
+                create_provider_with_network(&ds_type, &config, &creds, None, &policy).await;
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("{ds_type} must refuse"));
+            assert_eq!(
+                err.to_string(),
+                crate::net_policy::ADDRESS_REFUSED,
+                "{ds_type}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_save_path_check_refuses_the_same_hosts_the_providers_do() {
+        let policy = NetworkPolicy::restricted(public_only);
+        for (ds_type, config, _) in user_host_datasources("127.0.0.1", 5432) {
+            let err = check_datasource_hosts(&ds_type, &config, &policy)
+                .await
+                .expect_err(&format!("{ds_type} must be refused at save"));
+            assert_eq!(
+                err.to_string(),
+                crate::net_policy::ADDRESS_REFUSED,
+                "{ds_type}"
+            );
+            // An unrestricted policy accepts it.
+            check_datasource_hosts(&ds_type, &config, &NetworkPolicy::unrestricted())
+                .await
+                .unwrap();
+        }
+        // BigQuery has no user-typed host.
+        check_datasource_hosts(&DatasourceType::BigQuery, &serde_json::json!({}), &policy)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_databricks_save_check_judges_the_url_the_provider_dials() {
+        let policy = NetworkPolicy::restricted(public_only);
+        let config = serde_json::json!({
+            "server_hostname": "127.0.0.1:443/x#",
+            "http_path": "/sql/1.0/warehouses/abc",
+        });
+        let err = check_datasource_hosts(&DatasourceType::Databricks, &config, &policy)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), crate::net_policy::ADDRESS_REFUSED);
+    }
+
+    #[cfg(feature = "ssh")]
+    #[tokio::test]
+    async fn ssh_config_does_not_exempt_a_provider_that_never_uses_a_tunnel() {
+        let policy = NetworkPolicy::restricted(public_only);
+        for (ds_type, config) in [
+            (
+                DatasourceType::Databricks,
+                serde_json::json!({
+                    "server_hostname": "127.0.0.1",
+                    "http_path": "/sql/1.0/warehouses/abc",
+                    "ssh_enabled": true, "ssh_host": "93.184.216.34",
+                    "ssh_username": "u", "ssh_private_key": "k",
+                }),
+            ),
+            (
+                DatasourceType::FlareDb,
+                serde_json::json!({
+                    "host": "127.0.0.1", "port": 8123,
+                    "ssh_enabled": true, "ssh_host": "93.184.216.34",
+                    "ssh_username": "u", "ssh_private_key": "k",
+                }),
+            ),
+        ] {
+            let err = check_datasource_hosts(&ds_type, &config, &policy)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                crate::net_policy::ADDRESS_REFUSED,
+                "{ds_type}"
+            );
+        }
+    }
+
+    #[cfg(feature = "redshift")]
+    #[tokio::test]
+    async fn redshift_iam_region_endpoint_goes_through_the_network_policy() {
+        let policy = NetworkPolicy::restricted(public_only)
+            .with_resolver(std::sync::Arc::new(ResolvesInside));
+        let config = serde_json::json!({
+            "host": "93.184.216.34", "port": 5439, "database": "dev",
+            "ssl_mode": "disable",
+        });
+        let creds = serde_json::json!({
+            "iam": true,
+            "cluster_identifier": "mycluster",
+            "region": "us-east-1",
+            "db_user": "admin",
+            "access_key_id": "AKID",
+            "secret_access_key": "SECRET",
+        });
+        let err =
+            create_provider_with_network(&DatasourceType::Redshift, &config, &creds, None, &policy)
+                .await
+                .err()
+                .expect("a private resolution of the IAM endpoint must be refused");
+        assert_eq!(err.to_string(), crate::net_policy::ADDRESS_REFUSED);
+    }
+
+    #[cfg(feature = "ssh")]
+    #[tokio::test]
+    async fn with_an_ssh_tunnel_the_bastion_is_judged_not_the_database_host() {
+        let policy = NetworkPolicy::restricted(public_only);
+        // A private database host behind a public bastion is fine: it is dialled from
+        // the bastion's network. A private bastion is refused.
+        let behind_public_bastion = serde_json::json!({
+            "host": "10.0.0.5", "ssh_enabled": true, "ssh_host": "93.184.216.34",
+            "ssh_username": "u", "ssh_private_key": "k",
+        });
+        check_datasource_hosts(&DatasourceType::Postgres, &behind_public_bastion, &policy)
+            .await
+            .unwrap();
+        let private_bastion = serde_json::json!({
+            "host": "93.184.216.34", "ssh_enabled": true, "ssh_host": "10.0.0.5",
+            "ssh_username": "u", "ssh_private_key": "k",
+        });
+        let err = check_datasource_hosts(&DatasourceType::Postgres, &private_bastion, &policy)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), crate::net_policy::ADDRESS_REFUSED);
+    }
+
+    #[tokio::test]
+    async fn the_refusal_does_not_depend_on_whether_anything_listens() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = listener.local_addr().unwrap().port();
+        let closed = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let policy = NetworkPolicy::restricted(public_only);
+        for ((ds_type, config_open, creds), (_, config_closed, _)) in
+            user_host_datasources("127.0.0.1", open)
+                .into_iter()
+                .zip(user_host_datasources("127.0.0.1", closed))
+        {
+            let a = create_provider_with_network(&ds_type, &config_open, &creds, None, &policy)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            let b = create_provider_with_network(&ds_type, &config_closed, &creds, None, &policy)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            assert_eq!(a, b, "{ds_type}");
+        }
     }
 
     #[test]

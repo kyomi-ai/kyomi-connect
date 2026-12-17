@@ -24,6 +24,7 @@ use serde_json::Value;
 use tonic::transport::Channel;
 
 use crate::arrow_builder::{batch_to_ipc_bytes, schema_to_ipc_bytes};
+use crate::net_policy::NetworkPolicy;
 use crate::provider::{
     ColumnInfo, DatasourceProvider, DiscoveryResult, DryRunResult, QueryResult, QueryStatus,
 };
@@ -53,7 +54,26 @@ impl FlareDbProvider {
     /// cannot be established.
     pub async fn new(
         connection_config: &Value,
+        credentials: &Value,
+    ) -> kyomi_connect_protocol::Result<Self> {
+        Self::new_with_network(
+            connection_config,
+            credentials,
+            &NetworkPolicy::unrestricted(),
+        )
+        .await
+    }
+
+    /// Like [`new`](Self::new), but the host is reached only at addresses
+    /// `network` accepts, resolved and checked on every connect.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new), plus the policy's refusal.
+    pub async fn new_with_network(
+        connection_config: &Value,
         _credentials: &Value, // No auth for v1
+        network: &NetworkPolicy,
     ) -> kyomi_connect_protocol::Result<Self> {
         let host = connection_config
             .get("host")
@@ -65,19 +85,26 @@ impl FlareDbProvider {
             .unwrap_or(u64::from(DEFAULT_PORT)) as u16;
 
         let endpoint = format!("http://{host}:{port}");
-        let channel = Channel::from_shared(endpoint.clone())
-            .map_err(|e| {
-                kyomi_connect_protocol::Error::Internal(format!(
-                    "Invalid FlareDB endpoint '{endpoint}': {e}"
-                ))
-            })?
-            .connect()
-            .await
-            .map_err(|e| {
-                kyomi_connect_protocol::Error::Internal(format!(
-                    "Failed to connect to FlareDB at {endpoint}: {e}"
-                ))
-            })?;
+        let endpoint_config = Channel::from_shared(endpoint.clone()).map_err(|e| {
+            kyomi_connect_protocol::Error::Internal(format!(
+                "Invalid FlareDB endpoint '{endpoint}': {e}"
+            ))
+        })?;
+        let connected = if network.is_restricted() {
+            // Refuse a host up front with the clear message, then dial only
+            // through the connector, which resolves, checks and connects.
+            network.check_host(host, port).await?;
+            endpoint_config
+                .connect_with_connector(crate::net_policy::PolicyConnector(network.clone()))
+                .await
+        } else {
+            endpoint_config.connect().await
+        };
+        let channel = connected.map_err(|e| {
+            kyomi_connect_protocol::Error::Internal(format!(
+                "Failed to connect to FlareDB at {endpoint}: {e}"
+            ))
+        })?;
 
         tracing::info!(host, port, "Connected to FlareDB");
 

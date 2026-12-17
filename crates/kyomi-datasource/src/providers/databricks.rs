@@ -41,6 +41,7 @@ use serde_json::Value;
 use crate::provider::{ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus};
 use crate::type_mapping::map_databricks_type;
 
+use crate::net_policy::NetworkPolicy;
 use kyomi_connect_protocol::Error;
 
 /// Maximum time to wait for a statement to complete before giving up.
@@ -79,6 +80,25 @@ impl DatabricksProvider {
     pub async fn new(
         connection_config: &Value,
         credentials: &Value,
+    ) -> kyomi_connect_protocol::Result<Self> {
+        Self::new_with_network(
+            connection_config,
+            credentials,
+            &NetworkPolicy::unrestricted(),
+        )
+        .await
+    }
+
+    /// Like [`new`](Self::new), but the workspace host is reached only at the
+    /// address `network` accepts (resolved and checked once, then pinned).
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new), plus the policy's refusal.
+    pub async fn new_with_network(
+        connection_config: &Value,
+        credentials: &Value,
+        network: &NetworkPolicy,
     ) -> kyomi_connect_protocol::Result<Self> {
         let server_hostname = connection_config
             .get("server_hostname")
@@ -142,7 +162,8 @@ impl DatabricksProvider {
             // OAuth M2M fallback: exchange client_id + client_secret directly.
             // This path is hit when DatabricksProvider::new() is called without
             // a prior ensure_valid_oauth_credentials pass (e.g., tests).
-            let client = crate::http_client()?;
+            let client =
+                crate::network_http_client(network, &format!("https://{server_hostname}")).await?;
             let token_url = format!("https://{server_hostname}/oidc/v1/token");
             exchange_m2m_token(&client, &token_url, client_id, client_secret)
                 .await?
@@ -160,7 +181,8 @@ impl DatabricksProvider {
             "Connecting to Databricks"
         );
 
-        let client = crate::http_client()?;
+        let client =
+            crate::network_http_client(network, &format!("https://{server_hostname}")).await?;
 
         Ok(Self {
             client,

@@ -46,6 +46,7 @@ use crate::provider::{
 };
 use crate::{DATASOURCE_TIMEOUT_CONNECT, DATASOURCE_TIMEOUT_QUERY};
 
+use crate::net_policy::NetworkPolicy;
 #[cfg(feature = "ssh")]
 use crate::ssh_tunnel::{SshTunnel, SshTunnelConfig};
 use kyomi_connect_protocol::Error;
@@ -79,6 +80,27 @@ impl DataFusionClickHouseProvider {
     pub async fn new(
         connection_config: &Value,
         credentials: &Value,
+    ) -> kyomi_connect_protocol::Result<Self> {
+        Self::new_with_network(
+            connection_config,
+            credentials,
+            &NetworkPolicy::unrestricted(),
+        )
+        .await
+    }
+
+    /// Like [`new`](Self::new), but a direct connection reaches the host only at
+    /// an address `network` accepts, resolved and checked on every connect. With
+    /// an SSH tunnel the database is dialled from the bastion, which `network`
+    /// checks instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new), plus the policy's refusal.
+    pub async fn new_with_network(
+        connection_config: &Value,
+        credentials: &Value,
+        network: &NetworkPolicy,
     ) -> kyomi_connect_protocol::Result<Self> {
         let host = connection_config
             .get("host")
@@ -117,7 +139,7 @@ impl DataFusionClickHouseProvider {
         #[cfg(feature = "ssh")]
         let ssh_tunnel = match SshTunnelConfig::from_connection_config(connection_config) {
             Some(Ok(ssh_config)) => {
-                let tunnel = SshTunnel::connect(&ssh_config, &host, port).await?;
+                let tunnel = SshTunnel::connect_with(&ssh_config, &host, port, network).await?;
 
                 Some(tunnel)
             }
@@ -135,12 +157,12 @@ impl DataFusionClickHouseProvider {
                 .https_or_http()
                 .enable_http1()
                 .wrap_connector(TunnelConnector(tunnel.transport_addr()));
-            native_tunnel_client(connector)
+            native_client(connector)
         } else {
-            Client::default()
+            direct_client(network, &host, port).await?
         };
         #[cfg(not(feature = "ssh"))]
-        let client = Client::default();
+        let client = direct_client(network, &host, port).await?;
         let client = client
             .with_url(&url)
             .with_user(username)
@@ -407,6 +429,27 @@ impl DatasourceProvider for DataFusionClickHouseProvider {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// The client for a direct (no tunnel) connection. Unrestricted keeps the
+/// default client. A restricted policy refuses a host up front (the clear
+/// message), then dials only through [`PolicyConnector`], which resolves, checks
+/// and connects on every connection.
+async fn direct_client(
+    network: &NetworkPolicy,
+    host: &str,
+    port: u16,
+) -> kyomi_connect_protocol::Result<Client> {
+    if !network.is_restricted() {
+        return Ok(Client::default());
+    }
+    network.check_host(host, port).await?;
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(crate::net_policy::PolicyConnector(network.clone()));
+    Ok(native_client(connector))
+}
+
 /// Only chooses the dial endpoint; the outer HTTPS connector sees the original URI.
 #[cfg(feature = "ssh")]
 #[derive(Clone)]
@@ -437,8 +480,11 @@ impl tower_service::Service<http::Uri> for TunnelConnector {
     }
 }
 
-#[cfg(feature = "ssh")]
-fn native_tunnel_client(connector: hyper_rustls::HttpsConnector<TunnelConnector>) -> Client {
+fn native_client<C>(connector: hyper_rustls::HttpsConnector<C>) -> Client
+where
+    hyper_rustls::HttpsConnector<C>:
+        hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
+{
     Client::with_http_client(
         hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
             .build(connector),
@@ -669,7 +715,7 @@ mod portable_transport_tests {
                 .https_or_http()
                 .enable_http1()
                 .wrap_connector(TunnelConnector(addr));
-            let client = native_tunnel_client(connector).with_url(format!("https://{host}:8443"));
+            let client = native_client(connector).with_url(format!("https://{host}:8443"));
             let (result, accepted) =
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     tokio::join!(client.query("SELECT 1").execute(), server)

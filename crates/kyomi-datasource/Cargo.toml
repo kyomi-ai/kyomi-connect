@@ -1,6 +1,6 @@
 [package]
 name = "kyomi-datasource"
-version = "1.7.5"
+version = "1.7.6"
 edition = "2024"
 description = "Database provider implementations for Kyomi Connect"
 license = "Apache-2.0"
@@ -20,7 +20,7 @@ databricks = []
 sqlserver = ["dep:tiberius", "dep:tokio-util"]
 synapse = ["dep:tiberius", "dep:tokio-util"]
 bigquery = ["dep:jsonwebtoken"]
-flaredb = ["dep:arrow-flight", "dep:tonic"]
+flaredb = ["dep:arrow-flight", "dep:tonic", "dep:hyper-util", "dep:tower-service", "dep:http"]
 ssh = ["dep:russh"]
 datafusion-providers = ["dep:datafusion", "dep:clickhouse", "dep:arrow-ipc", "dep:hyper-util", "dep:hyper-rustls", "dep:tower-service", "dep:http"]
 

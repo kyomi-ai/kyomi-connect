@@ -39,6 +39,8 @@ use crate::provider::{ColumnInfo, DatasourceProvider, DryRunResult, QueryResult,
 use crate::ssh_tunnel::{SshTunnel, SshTunnelConfig};
 use crate::type_mapping::map_postgres_type_oid;
 
+use crate::net_policy::NetworkPolicy;
+use crate::policy_relay::{PolicyRelay, bind_policy_relay};
 use kyomi_connect_protocol::Error;
 
 /// Default PostgreSQL port.
@@ -60,6 +62,8 @@ pub struct PostgresProvider {
     /// SSH tunnel, if configured. Held to keep the tunnel alive.
     #[cfg(feature = "ssh")]
     _ssh_tunnel: Option<SshTunnel>,
+    /// Relay that checks and pins every connection when a network policy applies.
+    _policy_relay: Option<PolicyRelay>,
 }
 
 impl PostgresProvider {
@@ -80,6 +84,27 @@ impl PostgresProvider {
     pub async fn new(
         connection_config: &Value,
         credentials: &Value,
+    ) -> kyomi_connect_protocol::Result<Self> {
+        Self::new_with_network(
+            connection_config,
+            credentials,
+            &NetworkPolicy::unrestricted(),
+        )
+        .await
+    }
+
+    /// Like [`new`](Self::new), but a direct connection is made only to an
+    /// address `network` accepts, resolved and checked on every (re)connect.
+    /// With an SSH tunnel the database is dialled from the bastion, which
+    /// `network` checks instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new), plus the policy's refusal.
+    pub async fn new_with_network(
+        connection_config: &Value,
+        credentials: &Value,
+        network: &NetworkPolicy,
     ) -> kyomi_connect_protocol::Result<Self> {
         let host = connection_config
             .get("host")
@@ -117,7 +142,7 @@ impl PostgresProvider {
         #[cfg(feature = "ssh")]
         let ssh_tunnel = match SshTunnelConfig::from_connection_config(connection_config) {
             Some(Ok(ssh_config)) => {
-                let tunnel = SshTunnel::connect(&ssh_config, &host, port).await?;
+                let tunnel = SshTunnel::connect_with(&ssh_config, &host, port, network).await?;
                 #[cfg(unix)]
                 let tunnel = {
                     let mut tunnel = tunnel;
@@ -128,6 +153,18 @@ impl PostgresProvider {
             }
             Some(Err(e)) => return Err(e),
             None => None,
+        };
+
+        // A direct connection is checked and pinned by the network policy; with a
+        // tunnel the database is dialled from the bastion (checked by `connect_with`).
+        #[cfg(feature = "ssh")]
+        let tunneled = ssh_tunnel.is_some();
+        #[cfg(not(feature = "ssh"))]
+        let tunneled = false;
+        let policy_relay = if tunneled {
+            None
+        } else {
+            bind_policy_relay(network, &host, port).await?
         };
 
         let ssl_mode = parse_pg_ssl_mode(ssl_mode_str);
@@ -159,6 +196,12 @@ impl PostgresProvider {
             connect_options = connect_options.ssl_root_cert(ssl_ca);
         }
 
+        #[cfg(unix)]
+        if let Some(relay) = &policy_relay {
+            // Keep the host name for TLS; dial the relay that pins the address.
+            connect_options = connect_options.socket(relay.dir());
+        }
+
         let pool = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_CONNECT,
             PgPool::connect_with(connect_options),
@@ -176,6 +219,7 @@ impl PostgresProvider {
             pool,
             #[cfg(feature = "ssh")]
             _ssh_tunnel: ssh_tunnel,
+            _policy_relay: policy_relay,
         })
     }
 }
