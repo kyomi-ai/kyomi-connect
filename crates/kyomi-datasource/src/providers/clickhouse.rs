@@ -44,6 +44,7 @@ use crate::provider::{
 use crate::ssh_tunnel::{SshTunnel, SshTunnelConfig};
 use crate::type_mapping::map_clickhouse_type;
 
+use crate::net_policy::NetworkPolicy;
 use kyomi_connect_protocol::Error;
 
 /// Default ClickHouse HTTP port.
@@ -87,6 +88,27 @@ impl ClickHouseProvider {
         connection_config: &Value,
         credentials: &Value,
     ) -> kyomi_connect_protocol::Result<Self> {
+        Self::new_with_network(
+            connection_config,
+            credentials,
+            &NetworkPolicy::unrestricted(),
+        )
+        .await
+    }
+
+    /// Like [`new`](Self::new), but a direct connection reaches the host only at
+    /// the address `network` accepts (resolved and checked once, then pinned).
+    /// With an SSH tunnel the database is dialled from the bastion, which
+    /// `network` checks instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new), plus the policy's refusal.
+    pub async fn new_with_network(
+        connection_config: &Value,
+        credentials: &Value,
+        network: &NetworkPolicy,
+    ) -> kyomi_connect_protocol::Result<Self> {
         let host = connection_config
             .get("host")
             .and_then(|v| v.as_str())
@@ -126,7 +148,7 @@ impl ClickHouseProvider {
         #[cfg(feature = "ssh")]
         let ssh_tunnel = match SshTunnelConfig::from_connection_config(connection_config) {
             Some(Ok(ssh_config)) => {
-                let mut tunnel = SshTunnel::connect(&ssh_config, &host, port).await?;
+                let mut tunnel = SshTunnel::connect_with(&ssh_config, &host, port, network).await?;
                 tunnel.bind_http_proxy().await?;
 
                 Some(tunnel)
@@ -164,8 +186,10 @@ impl ClickHouseProvider {
         let builder = if let Some(tunnel) = &ssh_tunnel {
             builder.no_proxy().proxy(tunnel.http_proxy()?)
         } else {
-            builder
+            network.pin_http(builder, &host, port).await?
         };
+        #[cfg(not(feature = "ssh"))]
+        let builder = network.pin_http(builder, &host, port).await?;
         let client = builder.build().map_err(|e| {
             Error::Internal(format!(
                 "Failed to build ClickHouse HTTP client: {}",

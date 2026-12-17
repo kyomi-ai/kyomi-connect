@@ -20,9 +20,14 @@ use std::time::Duration;
 
 pub mod arrow_builder;
 pub mod factory;
+pub mod net_policy;
 pub mod oauth_refresh;
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+mod policy_relay;
 pub mod provider;
 pub mod providers;
+#[cfg(all(unix, any(feature = "postgres", feature = "mysql", feature = "ssh")))]
+mod relay;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 mod sqlx;
 #[cfg(feature = "ssh")]
@@ -36,8 +41,14 @@ pub mod type_mapping;
 // Re-exports — convenient access to key types
 // ---------------------------------------------------------------------------
 
-pub use factory::{UserContext, create_provider, resolve_shared_credentials};
-pub use oauth_refresh::ensure_valid_oauth_credentials;
+pub use factory::{
+    UserContext, check_datasource_hosts, create_provider, create_provider_with_network,
+    resolve_shared_credentials,
+};
+pub use net_policy::NetworkPolicy;
+pub use oauth_refresh::{
+    ensure_valid_oauth_credentials, ensure_valid_oauth_credentials_with_network,
+};
 pub use provider::{
     ColumnInfo, DatasourceProvider, DiscoveryResult, DryRunResult, QueryResult, QueryStatus,
     SimpleType,
@@ -68,6 +79,25 @@ pub fn http_client() -> kyomi_connect_protocol::Result<reqwest::Client> {
     http_client_builder().build().map_err(|e| {
         kyomi_connect_protocol::Error::Internal(format!("Failed to build HTTP client: {e}"))
     })
+}
+
+/// The shared HTTP client for a host a user typed (Snowflake account, Databricks
+/// workspace). Unrestricted, it is [`http_client`]. Restricted, it reaches the
+/// host the URL names only at the address `network` checked.
+pub(crate) async fn network_http_client(
+    network: &NetworkPolicy,
+    url: &str,
+) -> kyomi_connect_protocol::Result<reqwest::Client> {
+    network
+        .pin_http_url(http_client_builder(), url)
+        .await?
+        .build()
+        .map_err(|e| {
+            kyomi_connect_protocol::Error::Internal(format!(
+                "Failed to build HTTP client: {}",
+                e.without_url()
+            ))
+        })
 }
 
 /// Start an HTTP client with the shared User-Agent before provider-specific configuration.

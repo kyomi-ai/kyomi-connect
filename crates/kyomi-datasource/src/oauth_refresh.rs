@@ -14,6 +14,7 @@
 //! | Databricks | `https://{host}/oidc/v1/token` |
 //! | Synapse | `https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token` |
 
+use crate::net_policy::NetworkPolicy;
 use chrono::{DateTime, Utc};
 use kyomi_connect_protocol::DatasourceType;
 use kyomi_connect_protocol::Error;
@@ -50,6 +51,28 @@ pub async fn ensure_valid_oauth_credentials(
     connection_config: &Value,
     ds_type: &DatasourceType,
 ) -> kyomi_connect_protocol::Result<Value> {
+    ensure_valid_oauth_credentials_with_network(
+        credentials,
+        connection_config,
+        ds_type,
+        &NetworkPolicy::unrestricted(),
+    )
+    .await
+}
+
+/// Like [`ensure_valid_oauth_credentials`], but the token requests to a host a
+/// user typed (a Snowflake account, a Databricks workspace) reach it only at the
+/// address `network` accepts. The Google and Microsoft token endpoints are fixed.
+///
+/// # Errors
+///
+/// As [`ensure_valid_oauth_credentials`], plus the policy's refusal.
+pub async fn ensure_valid_oauth_credentials_with_network(
+    credentials: &Value,
+    connection_config: &Value,
+    ds_type: &DatasourceType,
+    network: &NetworkPolicy,
+) -> kyomi_connect_protocol::Result<Value> {
     // Only certain types use per-datasource OAuth
     if !uses_per_datasource_oauth(ds_type) {
         return Ok(credentials.clone());
@@ -66,7 +89,7 @@ pub async fn ensure_valid_oauth_credentials(
         // refresh_token.  We cache the exchanged access_token + expiry in the
         // credentials so subsequent calls reuse it until it expires.
         if *ds_type == DatasourceType::Databricks {
-            return handle_databricks_m2m(credentials, connection_config).await;
+            return handle_databricks_m2m(credentials, connection_config, network).await;
         }
 
         return Ok(credentials.clone());
@@ -85,7 +108,10 @@ pub async fn ensure_valid_oauth_credentials(
     let Some(refresh_token) = refresh_token else {
         return Ok(credentials.clone());
     };
-    let client = crate::http_client()?;
+    let client = match user_typed_host_url(ds_type, connection_config) {
+        Some(url) => crate::network_http_client(network, &url).await?,
+        None => crate::http_client()?,
+    };
 
     let refresh_result = match ds_type {
         DatasourceType::BigQuery => {
@@ -126,6 +152,22 @@ pub async fn ensure_valid_oauth_credentials(
                 "OAuth token refresh failed: {err_msg}"
             )))
         }
+    }
+}
+
+/// The base URL of the host a user typed for this datasource type, if its token
+/// endpoint lives on it (Snowflake account, Databricks workspace).
+fn user_typed_host_url(ds_type: &DatasourceType, connection_config: &Value) -> Option<String> {
+    match ds_type {
+        DatasourceType::Snowflake => connection_config
+            .get("account")
+            .and_then(|v| v.as_str())
+            .map(|account| format!("https://{account}.snowflakecomputing.com")),
+        DatasourceType::Databricks => connection_config
+            .get("server_hostname")
+            .and_then(|v| v.as_str())
+            .map(|host| format!("https://{host}")),
+        _ => None,
     }
 }
 
@@ -406,6 +448,7 @@ async fn refresh_synapse(
 async fn handle_databricks_m2m(
     credentials: &Value,
     connection_config: &Value,
+    network: &NetworkPolicy,
 ) -> kyomi_connect_protocol::Result<Value> {
     let client_id = credentials
         .get("client_id")
@@ -443,7 +486,7 @@ async fn handle_databricks_m2m(
         })?;
 
     let token_url = format!("https://{server_hostname}/oidc/v1/token");
-    let http = crate::http_client()?;
+    let http = crate::network_http_client(network, &format!("https://{server_hostname}")).await?;
 
     tracing::info!("Databricks M2M token expired or missing, exchanging client_credentials");
 
@@ -479,6 +522,7 @@ async fn handle_databricks_m2m(
 async fn handle_databricks_m2m(
     credentials: &Value,
     _connection_config: &Value,
+    _network: &NetworkPolicy,
 ) -> kyomi_connect_protocol::Result<Value> {
     // Without the databricks feature, M2M token exchange is not available.
     // Return credentials as-is (the caller will fail naturally if a valid
@@ -889,5 +933,42 @@ mod tests {
             .await
             .expect("should succeed");
         assert_eq!(result, creds);
+    }
+
+    #[tokio::test]
+    async fn restricted_policy_refuses_a_private_snowflake_refresh_host() {
+        let creds = serde_json::json!({
+            "oauth_access_token": "expired",
+            "oauth_refresh_token": "refresh-token",
+            "oauth_token_expiry": "2000-01-01T00:00:00Z",
+        });
+        // The account becomes a URL host; a port/path break-out names 127.0.0.1.
+        let config = serde_json::json!({"account": "127.0.0.1:443/x#"});
+        let policy = NetworkPolicy::restricted(|ip| !ip.is_loopback());
+        let err = ensure_valid_oauth_credentials_with_network(
+            &creds,
+            &config,
+            &DatasourceType::Snowflake,
+            &policy,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), crate::net_policy::ADDRESS_REFUSED);
+    }
+
+    #[tokio::test]
+    async fn restricted_policy_refuses_a_private_databricks_m2m_token_host() {
+        let creds = serde_json::json!({"client_id": "id", "client_secret": "secret"});
+        let config = serde_json::json!({"server_hostname": "127.0.0.1"});
+        let policy = NetworkPolicy::restricted(|ip| !ip.is_loopback());
+        let err = ensure_valid_oauth_credentials_with_network(
+            &creds,
+            &config,
+            &DatasourceType::Databricks,
+            &policy,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), crate::net_policy::ADDRESS_REFUSED);
     }
 }

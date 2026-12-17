@@ -56,6 +56,8 @@ use crate::providers::sqlx_common;
 use crate::ssh_tunnel::{SshTunnel, SshTunnelConfig};
 use crate::type_mapping::map_redshift_type_code;
 
+use crate::net_policy::NetworkPolicy;
+use crate::policy_relay::{PolicyRelay, bind_policy_relay};
 use kyomi_connect_protocol::Error;
 
 /// Default Redshift port.
@@ -79,6 +81,8 @@ pub struct RedshiftProvider {
     /// SSH tunnel, if configured. Held to keep the tunnel alive.
     #[cfg(feature = "ssh")]
     _ssh_tunnel: Option<SshTunnel>,
+    /// Relay that checks and pins every connection when a network policy applies.
+    _policy_relay: Option<PolicyRelay>,
 }
 
 impl RedshiftProvider {
@@ -96,6 +100,27 @@ impl RedshiftProvider {
     pub async fn new(
         connection_config: &Value,
         credentials: &Value,
+    ) -> kyomi_connect_protocol::Result<Self> {
+        Self::new_with_network(
+            connection_config,
+            credentials,
+            &NetworkPolicy::unrestricted(),
+        )
+        .await
+    }
+
+    /// Like [`new`](Self::new), but a direct connection is made only to an
+    /// address `network` accepts, resolved and checked on every (re)connect.
+    /// With an SSH tunnel the database is dialled from the bastion, which
+    /// `network` checks instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new), plus the policy's refusal.
+    pub async fn new_with_network(
+        connection_config: &Value,
+        credentials: &Value,
+        network: &NetworkPolicy,
     ) -> kyomi_connect_protocol::Result<Self> {
         let host = connection_config
             .get("host")
@@ -127,7 +152,7 @@ impl RedshiftProvider {
             .unwrap_or(false);
 
         let (username, password) = if use_iam {
-            resolve_iam_credentials(credentials, database).await?
+            resolve_iam_credentials(credentials, database, network).await?
         } else {
             resolve_standard_credentials(credentials)?
         };
@@ -136,7 +161,7 @@ impl RedshiftProvider {
         #[cfg(feature = "ssh")]
         let ssh_tunnel = match SshTunnelConfig::from_connection_config(connection_config) {
             Some(Ok(ssh_config)) => {
-                let tunnel = SshTunnel::connect(&ssh_config, &host, port).await?;
+                let tunnel = SshTunnel::connect_with(&ssh_config, &host, port, network).await?;
                 #[cfg(unix)]
                 let tunnel = {
                     let mut tunnel = tunnel;
@@ -147,6 +172,18 @@ impl RedshiftProvider {
             }
             Some(Err(e)) => return Err(e),
             None => None,
+        };
+
+        // A direct connection is checked and pinned by the network policy; with a
+        // tunnel the database is dialled from the bastion (checked by `connect_with`).
+        #[cfg(feature = "ssh")]
+        let tunneled = ssh_tunnel.is_some();
+        #[cfg(not(feature = "ssh"))]
+        let tunneled = false;
+        let policy_relay = if tunneled {
+            None
+        } else {
+            bind_policy_relay(network, &host, port).await?
         };
 
         let ssl_mode = parse_redshift_ssl_mode(ssl_mode_str);
@@ -180,6 +217,12 @@ impl RedshiftProvider {
             connect_options = connect_options.ssl_root_cert(ssl_ca);
         }
 
+        #[cfg(unix)]
+        if let Some(relay) = &policy_relay {
+            // Keep the host name for TLS; dial the relay that pins the address.
+            connect_options = connect_options.socket(relay.dir());
+        }
+
         let pool = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_CONNECT,
             PgPool::connect_with(connect_options),
@@ -197,6 +240,7 @@ impl RedshiftProvider {
             pool,
             #[cfg(feature = "ssh")]
             _ssh_tunnel: ssh_tunnel,
+            _policy_relay: policy_relay,
         })
     }
 }
@@ -521,6 +565,7 @@ fn resolve_standard_credentials(
 async fn resolve_iam_credentials(
     credentials: &Value,
     database: &str,
+    network: &NetworkPolicy,
 ) -> kyomi_connect_protocol::Result<(String, String)> {
     let cluster_identifier = credentials
         .get("cluster_identifier")
@@ -533,6 +578,12 @@ async fn resolve_iam_credentials(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error::Provider("Redshift IAM auth requires region".into()))?;
+    if !region
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(Error::Provider("Redshift IAM region is invalid".into()));
+    }
 
     let db_user = credentials
         .get("db_user")
@@ -577,8 +628,15 @@ async fn resolve_iam_credentials(
         "Requesting Redshift IAM temporary credentials"
     );
 
-    let temp_creds =
-        get_cluster_credentials(&aws_creds, region, cluster_identifier, db_user, database).await?;
+    let temp_creds = get_cluster_credentials(
+        &aws_creds,
+        region,
+        cluster_identifier,
+        db_user,
+        database,
+        network,
+    )
+    .await?;
 
     tracing::info!(
         db_user = temp_creds.db_user,
@@ -627,6 +685,7 @@ async fn get_cluster_credentials(
     cluster_identifier: &str,
     db_user: &str,
     database: &str,
+    network: &NetworkPolicy,
 ) -> kyomi_connect_protocol::Result<TempCredentials> {
     let host = format!("redshift.{region}.amazonaws.com");
 
@@ -663,8 +722,8 @@ async fn get_cluster_credentials(
     // Build the full URL
     let url = format!("https://{host}/?{canonical_query_string}");
 
-    // Make the HTTP request
-    let client = crate::http_client()?;
+    // Make the HTTP request through the deployment's network policy.
+    let client = crate::network_http_client(network, &url).await?;
     let response = tokio::time::timeout(
         crate::DATASOURCE_TIMEOUT_CONNECT,
         client
@@ -1070,7 +1129,7 @@ mod tests {
             "access_key_id": "AKID",
             "secret_access_key": "SECRET",
         });
-        let result = resolve_iam_credentials(&creds, "dev").await;
+        let result = resolve_iam_credentials(&creds, "dev", &NetworkPolicy::unrestricted()).await;
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("cluster_identifier"), "Error: {err}");
@@ -1085,8 +1144,23 @@ mod tests {
             "access_key_id": "AKID",
             "secret_access_key": "SECRET",
         });
-        let result = resolve_iam_credentials(&creds, "dev").await;
+        let result = resolve_iam_credentials(&creds, "dev", &NetworkPolicy::unrestricted()).await;
         assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("region"), "Error: {err}");
+    }
+
+    #[tokio::test]
+    async fn resolve_iam_credentials_rejects_a_region_that_bends_the_endpoint_host() {
+        let creds = serde_json::json!({
+            "iam": true,
+            "cluster_identifier": "mycluster",
+            "region": "attacker.example/x",
+            "db_user": "admin",
+            "access_key_id": "AKID",
+            "secret_access_key": "SECRET",
+        });
+        let result = resolve_iam_credentials(&creds, "dev", &NetworkPolicy::unrestricted()).await;
         let err = result.unwrap_err().to_string();
         assert!(err.contains("region"), "Error: {err}");
     }
@@ -1100,7 +1174,7 @@ mod tests {
             "access_key_id": "AKID",
             "secret_access_key": "SECRET",
         });
-        let result = resolve_iam_credentials(&creds, "dev").await;
+        let result = resolve_iam_credentials(&creds, "dev", &NetworkPolicy::unrestricted()).await;
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("db_user"), "Error: {err}");
@@ -1118,7 +1192,7 @@ mod tests {
         let _env = crate::test_env::EnvVarGuard::acquire()
             .remove("AWS_ACCESS_KEY_ID")
             .remove("AWS_SECRET_ACCESS_KEY");
-        let result = resolve_iam_credentials(&creds, "dev").await;
+        let result = resolve_iam_credentials(&creds, "dev", &NetworkPolicy::unrestricted()).await;
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("AWS credentials"), "Error: {err}");

@@ -45,6 +45,7 @@ use crate::ssh_tunnel::{SshTunnel, SshTunnelConfig};
 
 use super::tsql_common::{self, TdsClient};
 
+use crate::net_policy::NetworkPolicy;
 use kyomi_connect_protocol::Error;
 
 /// Default Azure Synapse TDS port.
@@ -107,6 +108,27 @@ impl SynapseProvider {
         connection_config: &Value,
         credentials: &Value,
     ) -> kyomi_connect_protocol::Result<Self> {
+        Self::new_with_network(
+            connection_config,
+            credentials,
+            &NetworkPolicy::unrestricted(),
+        )
+        .await
+    }
+
+    /// Like [`new`](Self::new), but a direct connection is made only to the
+    /// address `network` accepts, resolved and checked once and connected to. With
+    /// an SSH tunnel the database is dialled from the bastion, which `network`
+    /// checks instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new), plus the policy's refusal.
+    pub async fn new_with_network(
+        connection_config: &Value,
+        credentials: &Value,
+        network: &NetworkPolicy,
+    ) -> kyomi_connect_protocol::Result<Self> {
         // Azure Synapse's TLS certificate is issued for the real hostname
         // (`*.azuresynapse.net`), so `server`/`port` must stay the true
         // remote endpoint for the lifetime of this function — they feed
@@ -165,7 +187,7 @@ impl SynapseProvider {
         #[cfg(feature = "ssh")]
         let ssh_tunnel = match SshTunnelConfig::from_connection_config(connection_config) {
             Some(Ok(ssh_config)) => {
-                let tunnel = SshTunnel::connect(&ssh_config, &server, port).await?;
+                let tunnel = SshTunnel::connect_with(&ssh_config, &server, port, network).await?;
                 Some(tunnel)
             }
             Some(Err(e)) => return Err(e),
@@ -201,22 +223,29 @@ impl SynapseProvider {
         #[cfg(not(feature = "ssh"))]
         let dial_addr = dial_address(&config, None);
 
-        let tcp = tokio::time::timeout(
-            crate::DATASOURCE_TIMEOUT_CONNECT,
-            TcpStream::connect(&dial_addr),
-        )
+        #[cfg(feature = "ssh")]
+        let tunneled = ssh_tunnel.is_some();
+        #[cfg(not(feature = "ssh"))]
+        let tunneled = false;
+        let tcp = tokio::time::timeout(crate::DATASOURCE_TIMEOUT_CONNECT, async {
+            if !tunneled && network.is_restricted() {
+                // Connect to the checked address, never to a second lookup.
+                network.connect_tcp(&server, port).await
+            } else {
+                TcpStream::connect(&dial_addr).await.map_err(|e| {
+                    Error::Internal(format!(
+                        "Azure Synapse TCP connection to {dial_addr} failed: {e}"
+                    ))
+                })
+            }
+        })
         .await
         .map_err(|_| {
             Error::Internal(format!(
                 "Azure Synapse TCP connection to {dial_addr} timed out after {}s",
                 crate::DATASOURCE_TIMEOUT_CONNECT.as_secs()
             ))
-        })?
-        .map_err(|e| {
-            Error::Internal(format!(
-                "Azure Synapse TCP connection to {dial_addr} failed: {e}"
-            ))
-        })?;
+        })??;
 
         tcp.set_nodelay(true)
             .map_err(|e| Error::Internal(format!("Failed to set TCP_NODELAY: {e}")))?;

@@ -52,6 +52,7 @@ use crate::ssh_tunnel::{SshTunnel, SshTunnelConfig};
 
 use super::tsql_common::{self, TdsClient};
 
+use crate::net_policy::NetworkPolicy;
 use kyomi_connect_protocol::Error;
 
 /// Default SQL Server TDS port.
@@ -90,6 +91,27 @@ impl SqlServerProvider {
     pub async fn new(
         connection_config: &Value,
         credentials: &Value,
+    ) -> kyomi_connect_protocol::Result<Self> {
+        Self::new_with_network(
+            connection_config,
+            credentials,
+            &NetworkPolicy::unrestricted(),
+        )
+        .await
+    }
+
+    /// Like [`new`](Self::new), but a direct connection is made only to the
+    /// address `network` accepts, resolved and checked once and connected to. With
+    /// an SSH tunnel the database is dialled from the bastion, which `network`
+    /// checks instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new), plus the policy's refusal.
+    pub async fn new_with_network(
+        connection_config: &Value,
+        credentials: &Value,
+        network: &NetworkPolicy,
     ) -> kyomi_connect_protocol::Result<Self> {
         let host = connection_config
             .get("host")
@@ -133,7 +155,7 @@ impl SqlServerProvider {
         #[cfg(feature = "ssh")]
         let ssh_tunnel = match SshTunnelConfig::from_connection_config(connection_config) {
             Some(Ok(ssh_config)) => {
-                let tunnel = SshTunnel::connect(&ssh_config, &host, port).await?;
+                let tunnel = SshTunnel::connect_with(&ssh_config, &host, port, network).await?;
 
                 Some(tunnel)
             }
@@ -178,18 +200,27 @@ impl SqlServerProvider {
         );
         #[cfg(not(feature = "ssh"))]
         let addr = config.get_addr();
-        let tcp =
-            tokio::time::timeout(crate::DATASOURCE_TIMEOUT_CONNECT, TcpStream::connect(&addr))
-                .await
-                .map_err(|_| {
-                    Error::Internal(format!(
-                        "SQL Server TCP connection to {addr} timed out after {}s",
-                        crate::DATASOURCE_TIMEOUT_CONNECT.as_secs()
-                    ))
-                })?
-                .map_err(|e| {
+        #[cfg(feature = "ssh")]
+        let tunneled = ssh_tunnel.is_some();
+        #[cfg(not(feature = "ssh"))]
+        let tunneled = false;
+        let tcp = tokio::time::timeout(crate::DATASOURCE_TIMEOUT_CONNECT, async {
+            if !tunneled && network.is_restricted() {
+                // Connect to the checked address, never to a second lookup.
+                network.connect_tcp(&host, port).await
+            } else {
+                TcpStream::connect(&addr).await.map_err(|e| {
                     Error::Internal(format!("SQL Server TCP connection to {addr} failed: {e}"))
-                })?;
+                })
+            }
+        })
+        .await
+        .map_err(|_| {
+            Error::Internal(format!(
+                "SQL Server TCP connection to {addr} timed out after {}s",
+                crate::DATASOURCE_TIMEOUT_CONNECT.as_secs()
+            ))
+        })??;
 
         tcp.set_nodelay(true)
             .map_err(|e| Error::Internal(format!("Failed to set TCP_NODELAY: {e}")))?;

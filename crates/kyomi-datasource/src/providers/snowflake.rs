@@ -51,6 +51,7 @@ use sha2::{Digest, Sha256};
 use crate::provider::{ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus};
 use crate::type_mapping::map_snowflake_type_code;
 
+use crate::net_policy::NetworkPolicy;
 use kyomi_connect_protocol::Error;
 
 /// Maximum time to wait for an async statement to complete before giving up.
@@ -115,6 +116,25 @@ impl SnowflakeProvider {
         connection_config: &Value,
         credentials: &Value,
     ) -> kyomi_connect_protocol::Result<Self> {
+        Self::new_with_network(
+            connection_config,
+            credentials,
+            &NetworkPolicy::unrestricted(),
+        )
+        .await
+    }
+
+    /// Like [`new`](Self::new), but the account host is reached only at the
+    /// address `network` accepts (resolved and checked once, then pinned).
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new), plus the policy's refusal.
+    pub async fn new_with_network(
+        connection_config: &Value,
+        credentials: &Value,
+        network: &NetworkPolicy,
+    ) -> kyomi_connect_protocol::Result<Self> {
         let account = connection_config
             .get("account")
             .and_then(|v| v.as_str())
@@ -141,7 +161,11 @@ impl SnowflakeProvider {
             .and_then(|v| v.as_str())
             .map(String::from);
 
-        let client = crate::http_client()?;
+        let client = crate::network_http_client(
+            network,
+            &format!("https://{account}.snowflakecomputing.com"),
+        )
+        .await?;
 
         // Determine auth method: OAuth > Key-pair > Password
         let oauth_token = credentials

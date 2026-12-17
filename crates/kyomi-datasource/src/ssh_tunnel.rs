@@ -44,10 +44,8 @@
 //!   warning, until its host key is confirmed ([`SshTunnelConfig::is_pinned`]).
 
 use std::net::SocketAddr;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,15 +53,11 @@ use std::sync::Arc;
 use russh::keys::PrivateKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-#[cfg(unix)]
-use tokio::net::UnixListener;
 use tokio::sync::Notify;
 
 use kyomi_connect_protocol::Error;
 
-// macOS sockaddr_un.sun_path is 104 bytes, including the terminating NUL.
-#[cfg(unix)]
-const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+use crate::net_policy::NetworkPolicy;
 
 /// Error text for saving an SSH tunnel with no pinned host key. Kyomi shows it
 /// as is, and the datasource form offers the confirm step it names.
@@ -131,7 +125,7 @@ pub struct SshTunnel {
     /// Latches when the SSH session ends; the relay and proxy tasks stop on it.
     session_ended: SessionEnded,
     #[cfg(unix)]
-    unix_socket: Option<UnixSocketRelay>,
+    unix_socket: Option<crate::relay::UnixRelay>,
 }
 
 impl SshTunnel {
@@ -161,11 +155,35 @@ impl SshTunnel {
         target_host: &str,
         target_port: u16,
     ) -> kyomi_connect_protocol::Result<Self> {
+        Self::connect_with(
+            cfg,
+            target_host,
+            target_port,
+            &NetworkPolicy::unrestricted(),
+        )
+        .await
+    }
+
+    /// Like [`connect`](Self::connect), but the bastion is dialled only at an
+    /// address `network` accepts: it is resolved and checked once and that
+    /// address is the one connected to. The target database is dialled from the
+    /// bastion's own network, so it is not checked here.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Self::connect), plus the policy's refusal.
+    pub async fn connect_with(
+        cfg: &SshTunnelConfig,
+        target_host: &str,
+        target_port: u16,
+        network: &NetworkPolicy,
+    ) -> kyomi_connect_protocol::Result<Self> {
         Self::connect_within(
             cfg,
             target_host,
             target_port,
             crate::DATASOURCE_TIMEOUT_CONNECT,
+            network,
         )
         .await
     }
@@ -177,6 +195,7 @@ impl SshTunnel {
         target_host: &str,
         target_port: u16,
         timeout: std::time::Duration,
+        network: &NetworkPolicy,
     ) -> kyomi_connect_protocol::Result<Self> {
         let ssh_port = effective_port(cfg.port);
 
@@ -204,16 +223,23 @@ impl SshTunnel {
         };
 
         let addr = format!("{}:{ssh_port}", cfg.host);
-        let mut handle = connect_client(tunnel_session_config(timeout), &addr, handler, timeout)
-            .await?
-            .map_err(|e| match (&cfg.host_fingerprint, presented.info()) {
-                (Some(expected), Some(actual))
-                    if !fingerprint_matches(expected, &actual.fingerprint) =>
-                {
-                    host_key_changed_error(&addr, expected, &actual)
-                }
-                _ => Error::Internal(format!("SSH connection to {addr} failed: {e}")),
-            })?;
+        let mut handle = connect_client(
+            tunnel_session_config(timeout),
+            &cfg.host,
+            ssh_port,
+            handler,
+            timeout,
+            network,
+        )
+        .await?
+        .map_err(|e| match (&cfg.host_fingerprint, presented.info()) {
+            (Some(expected), Some(actual))
+                if !fingerprint_matches(expected, &actual.fingerprint) =>
+            {
+                host_key_changed_error(&addr, expected, &actual)
+            }
+            _ => Error::Internal(format!("SSH connection to {addr} failed: {e}")),
+        })?;
 
         // Authenticate with the private key
         authenticate(&mut handle, &cfg.username, private_key, timeout).await?;
@@ -274,73 +300,40 @@ impl SshTunnel {
         &mut self,
         database_port: u16,
     ) -> kyomi_connect_protocol::Result<PathBuf> {
-        let socket_name = format!(".s.PGSQL.{database_port}");
         if let Some(socket) = &self.unix_socket
-            && socket.path.file_name() == Some(std::ffi::OsStr::new(&socket_name))
+            && socket.is_for_port(database_port)
         {
-            return Ok(socket.path.clone());
+            return Ok(socket.path().to_path_buf());
         }
-        let dir = create_socket_directory(&std::env::temp_dir(), database_port)?;
-        let path = dir.join(socket_name);
-        let listener = match UnixListener::bind(&path) {
-            Ok(listener) => listener,
-            Err(e) => {
-                let _ = std::fs::remove_dir(&dir);
-                return Err(Error::Internal(format!(
-                    "Failed to bind SSH tunnel socket: {e}"
-                )));
-            }
-        };
         let target = self.local_addr;
-        let shutdown = self.shutdown.clone();
-        let mut ended = self.session_ended.clone();
-        let task_handle = tokio::spawn(async move {
-            let mut connections = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    _ = shutdown.notified() => break,
-                    () = session_ended(&mut ended) => break,
-                    Some(_) = connections.join_next(), if !connections.is_empty() => {},
-                    accepted = listener.accept() => match accepted {
-                        Ok((mut stream, _)) => {
-                            connections.spawn(async move {
-                                match tokio::net::TcpStream::connect(target).await {
-                                    Ok(mut tcp) => {
-                                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
-                                    }
-                                    Err(e) => tracing::warn!(error = %e, "SSH tunnel socket relay failed"),
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "SSH tunnel socket accept failed");
-                            break;
-                        }
-                    }
-                }
-            }
-            connections.shutdown().await;
+        let dial: crate::relay::Dial = Arc::new(move || {
+            Box::pin(async move {
+                tokio::net::TcpStream::connect(target)
+                    .await
+                    .map_err(|e| Error::Internal(format!("SSH tunnel socket relay failed: {e}")))
+            })
         });
-        self.unix_socket = Some(UnixSocketRelay {
-            task_handle: Some(task_handle),
-            dir,
-            path: path.clone(),
-        });
+        let relay = crate::relay::UnixRelay::bind_with_stop(
+            database_port,
+            dial,
+            Some(self.session_ended.clone()),
+        )
+        .await?;
+        let path = relay.path().to_path_buf();
+        self.unix_socket = Some(relay);
         Ok(path)
     }
 
     /// Directory containing the PostgreSQL-compatible socket name.
     #[cfg(unix)]
     pub fn unix_socket_dir(&self) -> Option<&std::path::Path> {
-        self.unix_socket.as_ref().map(|socket| socket.dir.as_path())
+        self.unix_socket.as_ref().map(|socket| socket.dir())
     }
 
     /// Full socket path accepted by MySQL.
     #[cfg(unix)]
     pub fn unix_socket_path(&self) -> Option<&std::path::Path> {
-        self.unix_socket
-            .as_ref()
-            .map(|socket| socket.path.as_path())
+        self.unix_socket.as_ref().map(|socket| socket.path())
     }
 
     /// TCP dial endpoint, independent of the database TLS identity.
@@ -444,35 +437,6 @@ impl Drop for SshTunnel {
         if let Some(handle) = self.proxy_task_handle.take() {
             handle.abort();
         }
-    }
-}
-
-/// Own the compatibility listener and its private filesystem paths together.
-#[cfg(unix)]
-struct UnixSocketRelay {
-    task_handle: Option<tokio::task::JoinHandle<()>>,
-    dir: PathBuf,
-    path: PathBuf,
-}
-
-#[cfg(unix)]
-impl UnixSocketRelay {
-    async fn close(&mut self) {
-        if let Some(handle) = self.task_handle.take() {
-            handle.abort();
-            let _ = handle.await;
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for UnixSocketRelay {
-    fn drop(&mut self) {
-        if let Some(handle) = self.task_handle.take() {
-            handle.abort();
-        }
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_dir(&self.dir);
     }
 }
 
@@ -814,22 +778,29 @@ fn effective_port(port: u16) -> u16 {
 /// (including a refused host key).
 async fn connect_client(
     config: russh::client::Config,
-    addr: &str,
+    host: &str,
+    port: u16,
     handler: TunnelClientHandler,
     timeout: std::time::Duration,
+    network: &NetworkPolicy,
 ) -> kyomi_connect_protocol::Result<Result<russh::client::Handle<TunnelClientHandler>, russh::Error>>
 {
-    tokio::time::timeout(
-        timeout,
-        russh::client::connect(Arc::new(config), addr, handler),
-    )
-    .await
-    .map_err(|_| {
+    let addr = format!("{host}:{port}");
+    let dial = async {
+        if network.is_restricted() {
+            // Connect to the checked address; russh must not look the name up again.
+            let stream = network.connect_tcp(host, port).await?;
+            Ok(russh::client::connect_stream(Arc::new(config), stream, handler).await)
+        } else {
+            Ok(russh::client::connect(Arc::new(config), addr.as_str(), handler).await)
+        }
+    };
+    tokio::time::timeout(timeout, dial).await.map_err(|_| {
         Error::Internal(format!(
             "SSH connection to {addr} timed out after {}s",
             timeout.as_secs()
         ))
-    })
+    })?
 }
 
 /// Read the host key a bastion presents, without authenticating or sending
@@ -844,13 +815,28 @@ async fn connect_client(
 /// Returns an error if the bastion cannot be reached, the connection times
 /// out, or it presents no usable host key (for example a host certificate).
 pub async fn fetch_host_key(host: &str, port: u16) -> kyomi_connect_protocol::Result<HostKeyInfo> {
-    fetch_host_key_within(host, port, crate::DATASOURCE_TIMEOUT_CONNECT).await
+    fetch_host_key_with(host, port, &NetworkPolicy::unrestricted()).await
+}
+
+/// Like [`fetch_host_key`], but the bastion is dialled only at an address
+/// `network` accepts (resolved and checked once, then connected to).
+///
+/// # Errors
+///
+/// As [`fetch_host_key`], plus the policy's refusal.
+pub async fn fetch_host_key_with(
+    host: &str,
+    port: u16,
+    network: &NetworkPolicy,
+) -> kyomi_connect_protocol::Result<HostKeyInfo> {
+    fetch_host_key_within(host, port, crate::DATASOURCE_TIMEOUT_CONNECT, network).await
 }
 
 async fn fetch_host_key_within(
     host: &str,
     port: u16,
     timeout: std::time::Duration,
+    network: &NetworkPolicy,
 ) -> kyomi_connect_protocol::Result<HostKeyInfo> {
     if host.is_empty() {
         return Err(Error::Provider("SSH tunnel requires ssh_host".into()));
@@ -862,7 +848,15 @@ async fn fetch_host_key_within(
         presented: presented.clone(),
         session_ended: tokio::sync::watch::channel(false).0,
     };
-    let result = connect_client(session_config(timeout), &addr, handler, timeout).await?;
+    let result = connect_client(
+        session_config(timeout),
+        host,
+        effective_port(port),
+        handler,
+        timeout,
+        network,
+    )
+    .await?;
     // The handler always refuses the key, so a successful connect is not
     // possible; whether the key arrived is what matters.
     match presented.info() {
@@ -952,39 +946,6 @@ async fn proxy_connection(
     }
     tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
     Ok(())
-}
-
-/// Create a private socket directory under a path short enough for macOS
-/// `sockaddr_un`. A long TMPDIR must not make every tunneled connection fail.
-#[cfg(unix)]
-fn create_socket_directory(
-    preferred_dir: &std::path::Path,
-    database_port: u16,
-) -> kyomi_connect_protocol::Result<PathBuf> {
-    let name = format!("kyomi-ssh-{}", uuid::Uuid::new_v4().simple());
-    let socket_name = format!(".s.PGSQL.{database_port}");
-    let mut last_error = None;
-    for base in [
-        preferred_dir,
-        std::path::Path::new("/tmp"),
-        std::path::Path::new("/var/tmp"),
-    ] {
-        let dir = base.join(&name);
-        let socket_path = dir.join(&socket_name);
-        if socket_path.as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES {
-            continue;
-        }
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        match builder.create(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) => last_error = Some(e),
-        }
-    }
-    Err(Error::Internal(format!(
-        "Failed to create short SSH tunnel socket directory: {}",
-        last_error.map_or_else(|| "no usable short path".to_string(), |e| e.to_string())
-    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -2075,6 +2036,43 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
     }
 
     #[tokio::test]
+    async fn a_restricted_policy_never_dials_the_bastion_it_refuses() {
+        // A real bastion is listening on loopback; the policy refuses loopback, so
+        // neither connecting nor fetching the host key may reach it.
+        let key = SshTunnel::parse_private_key(ENCRYPTED_ED25519_KEY, Some("hunter42")).unwrap();
+        let (port, fingerprint, server) =
+            start_test_bastion("127.0.0.1:9".parse().unwrap(), key, false).await;
+        let refuse_loopback = NetworkPolicy::restricted(|ip| !ip.is_loopback());
+        let config = tunnel_config(
+            port,
+            ENCRYPTED_ED25519_KEY,
+            Some("hunter42"),
+            Some(fingerprint),
+        );
+        let err = SshTunnel::connect_with(&config, "db.example.test", 5432, &refuse_loopback)
+            .await
+            .err()
+            .expect("a loopback bastion must be refused");
+        assert_eq!(err.to_string(), crate::net_policy::ADDRESS_REFUSED);
+        let err = fetch_host_key_with("127.0.0.1", port, &refuse_loopback)
+            .await
+            .expect_err("fetching from a loopback bastion must be refused");
+        assert_eq!(err.to_string(), crate::net_policy::ADDRESS_REFUSED);
+        // The same bastion works when the policy accepts its address, and
+        // unrestricted behaviour is unchanged.
+        let allow_loopback = NetworkPolicy::restricted(|ip| ip.is_loopback());
+        assert!(
+            fetch_host_key_with("127.0.0.1", port, &allow_loopback)
+                .await
+                .is_ok()
+        );
+        SshTunnel::connect_with(&config, "db.example.test", 5432, &allow_loopback)
+            .await
+            .expect("an accepted bastion connects");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn unpinned_tunnel_still_connects() {
         let key = SshTunnel::parse_private_key(ENCRYPTED_ED25519_KEY, Some("hunter42")).unwrap();
         let (port, _, server) =
@@ -2142,9 +2140,14 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
                 }
             }
         });
-        let err = fetch_host_key_within("127.0.0.1", port, std::time::Duration::from_millis(500))
-            .await
-            .expect_err("a stalled handshake must fail");
+        let err = fetch_host_key_within(
+            "127.0.0.1",
+            port,
+            std::time::Duration::from_millis(500),
+            &NetworkPolicy::unrestricted(),
+        )
+        .await
+        .expect_err("a stalled handshake must fail");
         assert!(err.to_string().contains("timed out"), "got: {err}");
         tokio::time::timeout(std::time::Duration::from_secs(10), server)
             .await
@@ -2427,9 +2430,10 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
     fn unix_socket_compatibility_uses_short_private_directory() {
         use std::os::unix::fs::PermissionsExt;
         let long_tmpdir = PathBuf::from(format!("/tmp/{}", "x".repeat(150)));
-        let dir = create_socket_directory(&long_tmpdir, 65535).unwrap();
+        let dir = crate::relay::create_socket_directory(&long_tmpdir, 65535).unwrap();
         assert!(
-            dir.join(".s.PGSQL.65535").as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES
+            dir.join(".s.PGSQL.65535").as_os_str().as_bytes().len()
+                <= crate::relay::MAX_UNIX_SOCKET_PATH_BYTES
         );
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
@@ -2519,6 +2523,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             "db.example.test",
             5432,
             std::time::Duration::from_millis(500),
+            &NetworkPolicy::unrestricted(),
         )
         .await
         .err()
@@ -2554,6 +2559,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             "db.example.test",
             5432,
             std::time::Duration::from_secs(2),
+            &NetworkPolicy::unrestricted(),
         )
         .await
         .err()
@@ -2627,6 +2633,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             "db.example.test",
             5432,
             std::time::Duration::from_millis(1200),
+            &NetworkPolicy::unrestricted(),
         )
         .await
         .unwrap();
@@ -2679,6 +2686,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             "db.example.test",
             5432,
             std::time::Duration::from_millis(600),
+            &NetworkPolicy::unrestricted(),
         )
         .await
         .unwrap();
