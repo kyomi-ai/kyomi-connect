@@ -34,10 +34,11 @@ rsa = { version = "0.10", features = ["pkcs5"] }
 # HTTP client
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "stream"] }
 
-# SSH tunneling. 0.65 clears RUSTSEC-2026-0154 and -0492 to -0496. It resolves in
-# the downstream `kyomi` app next to `webauthn-rs` -> `crypto-glue` (checked
-# 2026-12-16); re-check that when raising the version.
-russh = "0.65"
+# SSH tunneling. 0.65 cleared RUSTSEC-2026-0154 and -0492 to -0496; 0.66 keeps
+# that and uses the stable `ssh-key` 0.7 instead of an exact release-candidate
+# pin. It resolves in the downstream `kyomi` app next to `webauthn-rs` ->
+# `crypto-glue`; re-check that when raising the version.
+russh = "0.66"
 
 # Type support
 rust_decimal = { version = "1", features = ["serde-with-str"] }
@@ -80,7 +81,7 @@ tower-service = "0.3"
 
 # Internal crates
 kyomi-connect-protocol = { version = "1.4.1", path = "crates/kyomi-connect-protocol" }
-kyomi-datasource = { version = "1.7.4", path = "crates/kyomi-datasource" }
+kyomi-datasource = { version = "1.7.5", path = "crates/kyomi-datasource" }
 
 [profile.release]
 opt-level = "z"

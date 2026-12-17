@@ -18,6 +18,18 @@
 //! tunnel.close().await;
 //! ```
 //!
+//! ## Lifetime
+//!
+//! Once authenticated, the tunnel sends an SSH keepalive every third of
+//! [`DATASOURCE_TIMEOUT_CONNECT`](crate::DATASOURCE_TIMEOUT_CONNECT) of silence;
+//! any reply keeps it alive however long it sits idle. A bastion that misses
+//! two in a row (about that timeout of silence) or disconnects ends the SSH
+//! session, and the tunnel then stops listening: the local port, the Unix
+//! socket relay and the HTTP proxy stop accepting and drop their connections,
+//! so a client sees a refused or closed connection instead of one that never
+//! answers. A connect that times out or fails at any stage leaves no session
+//! or socket behind.
+//!
 //! ## Security
 //!
 //! * **Encrypted private keys**: set `ssh_passphrase` in `connection_config` if
@@ -61,6 +73,46 @@ pub const HOST_KEY_UNCONFIRMED: &str = "SSH host key not confirmed: fetch the se
 /// Default SSH port.
 const DEFAULT_SSH_PORT: u16 = 22;
 
+/// Tells whether an SSH session has ended. It latches, so a task that starts
+/// waiting after the session ended still sees it.
+type SessionEnded = tokio::sync::watch::Receiver<bool>;
+
+/// Resolves once the SSH session has ended (or its handler is gone).
+async fn session_ended(ended: &mut SessionEnded) {
+    let _ = ended.wait_for(|ended| *ended).await;
+}
+
+/// Keepalive requests in a row a bastion may leave unanswered before the tunnel
+/// treats it as dead and shuts down.
+const KEEPALIVE_MAX_MISSED: usize = 2;
+
+/// The russh settings every connection to a bastion starts with.
+///
+/// russh runs the session in a task of its own that a timeout around
+/// `connect` does not stop, so a server that stalls mid-handshake would keep
+/// the task and its socket alive. An inactivity timeout ends the session when
+/// nothing arrives for `timeout`, which closes the socket.
+fn session_config(timeout: std::time::Duration) -> russh::client::Config {
+    russh::client::Config {
+        inactivity_timeout: Some(timeout),
+        ..Default::default()
+    }
+}
+
+/// [`session_config`] for a tunnel, which must outlive idle periods.
+///
+/// Once authenticated, russh sends a keepalive request every `timeout / 3`
+/// of silence. Any reply from the bastion counts as activity, so a healthy
+/// idle tunnel stays up. A bastion that misses [`KEEPALIVE_MAX_MISSED`]
+/// keepalives in a row (about `timeout` of silence) ends the session.
+fn tunnel_session_config(timeout: std::time::Duration) -> russh::client::Config {
+    russh::client::Config {
+        keepalive_interval: Some(timeout / (KEEPALIVE_MAX_MISSED as u32 + 1)),
+        keepalive_max: KEEPALIVE_MAX_MISSED,
+        ..session_config(timeout)
+    }
+}
+
 /// An SSH tunnel that forwards local TCP connections to a remote target
 /// through an SSH bastion host.
 ///
@@ -76,6 +128,8 @@ pub struct SshTunnel {
     task_handle: Option<tokio::task::JoinHandle<()>>,
     proxy_task_handle: Option<tokio::task::JoinHandle<()>>,
     proxy_addr: Option<SocketAddr>,
+    /// Latches when the SSH session ends; the relay and proxy tasks stop on it.
+    session_ended: SessionEnded,
     #[cfg(unix)]
     unix_socket: Option<UnixSocketRelay>,
 }
@@ -107,6 +161,23 @@ impl SshTunnel {
         target_host: &str,
         target_port: u16,
     ) -> kyomi_connect_protocol::Result<Self> {
+        Self::connect_within(
+            cfg,
+            target_host,
+            target_port,
+            crate::DATASOURCE_TIMEOUT_CONNECT,
+        )
+        .await
+    }
+
+    /// [`Self::connect`] with the time allowed for each stage given, so tests
+    /// need not wait out the production timeout.
+    async fn connect_within(
+        cfg: &SshTunnelConfig,
+        target_host: &str,
+        target_port: u16,
+        timeout: std::time::Duration,
+    ) -> kyomi_connect_protocol::Result<Self> {
         let ssh_port = effective_port(cfg.port);
 
         tracing::info!(
@@ -122,39 +193,30 @@ impl SshTunnel {
 
         // Connect to the SSH server
         let presented = PresentedHostKey::default();
+        let (session_end, ended_rx) = tokio::sync::watch::channel(false);
         let handler = TunnelClientHandler {
             policy: match &cfg.host_fingerprint {
                 Some(expected) => HostKeyPolicy::Pinned(expected.clone()),
                 None => HostKeyPolicy::Unpinned,
             },
             presented: presented.clone(),
+            session_ended: session_end,
         };
 
         let addr = format!("{}:{ssh_port}", cfg.host);
-        let mut handle = connect_client(
-            russh::client::Config::default(),
-            &addr,
-            handler,
-            crate::DATASOURCE_TIMEOUT_CONNECT,
-        )
-        .await?
-        .map_err(|e| match (&cfg.host_fingerprint, presented.info()) {
-            (Some(expected), Some(actual))
-                if !fingerprint_matches(expected, &actual.fingerprint) =>
-            {
-                host_key_changed_error(&addr, expected, &actual)
-            }
-            _ => Error::Internal(format!("SSH connection to {addr} failed: {e}")),
-        })?;
+        let mut handle = connect_client(tunnel_session_config(timeout), &addr, handler, timeout)
+            .await?
+            .map_err(|e| match (&cfg.host_fingerprint, presented.info()) {
+                (Some(expected), Some(actual))
+                    if !fingerprint_matches(expected, &actual.fingerprint) =>
+                {
+                    host_key_changed_error(&addr, expected, &actual)
+                }
+                _ => Error::Internal(format!("SSH connection to {addr} failed: {e}")),
+            })?;
 
         // Authenticate with the private key
-        authenticate(
-            &mut handle,
-            &cfg.username,
-            private_key,
-            crate::DATASOURCE_TIMEOUT_CONNECT,
-        )
-        .await?;
+        authenticate(&mut handle, &cfg.username, private_key, timeout).await?;
 
         tracing::info!("SSH authentication successful");
 
@@ -178,6 +240,7 @@ impl SshTunnel {
         let shutdown_clone = shutdown.clone();
         let target_host_owned = target_host.to_string();
         let handle = Arc::new(handle);
+        let run_ended = ended_rx.clone();
 
         let task_handle = tokio::spawn(async move {
             Self::run_listener(
@@ -186,6 +249,7 @@ impl SshTunnel {
                 target_host_owned,
                 target_port,
                 shutdown_clone,
+                run_ended,
             )
             .await;
         });
@@ -196,6 +260,7 @@ impl SshTunnel {
             task_handle: Some(task_handle),
             proxy_task_handle: None,
             proxy_addr: None,
+            session_ended: ended_rx,
             #[cfg(unix)]
             unix_socket: None,
         })
@@ -228,11 +293,13 @@ impl SshTunnel {
         };
         let target = self.local_addr;
         let shutdown = self.shutdown.clone();
+        let mut ended = self.session_ended.clone();
         let task_handle = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = shutdown.notified() => break,
+                    () = session_ended(&mut ended) => break,
                     Some(_) = connections.join_next(), if !connections.is_empty() => {},
                     accepted = listener.accept() => match accepted {
                         Ok((mut stream, _)) => {
@@ -296,11 +363,13 @@ impl SshTunnel {
             .map_err(|e| Error::Internal(format!("Failed to read SSH HTTP proxy address: {e}")))?;
         let target = self.local_addr;
         let shutdown = self.shutdown.clone();
+        let mut ended = self.session_ended.clone();
         self.proxy_task_handle = Some(tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = shutdown.notified() => break,
+                    () = session_ended(&mut ended) => break,
                     Some(_) = connections.join_next(), if !connections.is_empty() => {},
                     accepted = listener.accept() => match accepted {
                         Ok((stream, _)) => {
@@ -478,6 +547,7 @@ impl SshTunnel {
         target_host: String,
         target_port: u16,
         shutdown: Arc<Notify>,
+        mut ended: SessionEnded,
     ) {
         let mut connections = tokio::task::JoinSet::new();
         loop {
@@ -485,6 +555,16 @@ impl SshTunnel {
                 Some(_) = connections.join_next(), if !connections.is_empty() => {},
                 _ = shutdown.notified() => {
                     tracing::debug!("SSH tunnel listener shutting down");
+                    break;
+                }
+                () = session_ended(&mut ended) => {
+                    // The bastion went away or stopped answering keepalives.
+                    // Stop listening and drop the active forwards, so clients
+                    // see a closed tunnel rather than one that never answers.
+                    // The Unix socket relay and HTTP proxy stop on the same
+                    // signal, so none of them can reach this port once it is
+                    // free for something else.
+                    tracing::warn!("SSH session ended; closing the tunnel");
                     break;
                 }
                 accept_result = listener.accept() => {
@@ -625,10 +705,25 @@ impl PresentedHostKey {
 struct TunnelClientHandler {
     policy: HostKeyPolicy,
     presented: PresentedHostKey,
+    /// Set when the SSH session ends (disconnect, keepalive or inactivity
+    /// timeout), so a tunnel can tear itself down.
+    session_ended: tokio::sync::watch::Sender<bool>,
 }
 
 impl russh::client::Handler for TunnelClientHandler {
     type Error = russh::Error;
+
+    async fn disconnected(
+        &mut self,
+        reason: russh::client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        // A watch value latches, so a task that looks later still sees it.
+        self.session_ended.send_replace(true);
+        match reason {
+            russh::client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            russh::client::DisconnectReason::Error(e) => Err(e),
+        }
+    }
 
     async fn check_server_key(
         &mut self,
@@ -765,15 +860,9 @@ async fn fetch_host_key_within(
     let handler = TunnelClientHandler {
         policy: HostKeyPolicy::Capture,
         presented: presented.clone(),
+        session_ended: tokio::sync::watch::channel(false).0,
     };
-    // russh runs the session in a task of its own that the timeout does not
-    // stop, so a server that stalls mid-handshake would keep it and its socket
-    // alive. This connection is short-lived, so an inactivity timeout ends it.
-    let config = russh::client::Config {
-        inactivity_timeout: Some(timeout),
-        ..Default::default()
-    };
-    let result = connect_client(config, &addr, handler, timeout).await?;
+    let result = connect_client(session_config(timeout), &addr, handler, timeout).await?;
     // The handler always refuses the key, so a successful connect is not
     // possible; whether the key arrived is what matters.
     match presented.info() {
@@ -1259,6 +1348,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             task_handle: None,
             proxy_task_handle: None,
             proxy_addr: None,
+            session_ended: never_ended(),
             #[cfg(unix)]
             unix_socket: None,
         };
@@ -1323,6 +1413,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             task_handle: None,
             proxy_task_handle: None,
             proxy_addr: None,
+            session_ended: never_ended(),
             #[cfg(unix)]
             unix_socket: None,
         };
@@ -1401,6 +1492,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             task_handle: None,
             proxy_task_handle: None,
             proxy_addr: None,
+            session_ended: never_ended(),
             #[cfg(unix)]
             unix_socket: None,
         };
@@ -1563,6 +1655,14 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         tokio_rustls::TlsAcceptor::from(Arc::new(config))
     }
 
+    /// A session-end signal that never fires, for tunnels built without a
+    /// session. The sender is leaked so the signal does not read as ended.
+    fn never_ended() -> SessionEnded {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        std::mem::forget(sender);
+        receiver
+    }
+
     fn test_tunnel(addr: SocketAddr) -> SshTunnel {
         SshTunnel {
             local_addr: addr,
@@ -1570,6 +1670,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             task_handle: None,
             proxy_task_handle: None,
             proxy_addr: None,
+            session_ended: never_ended(),
             #[cfg(unix)]
             unix_socket: None,
         }
@@ -2109,6 +2210,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         let mut handler = TunnelClientHandler {
             policy: HostKeyPolicy::Unpinned,
             presented: PresentedHostKey::default(),
+            session_ended: tokio::sync::watch::channel(false).0,
         };
         assert!(handler.check_server_key(&offered).await.unwrap());
         assert!(handler.check_server_key(&offered).await.unwrap());
@@ -2148,6 +2250,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             let mut handler = TunnelClientHandler {
                 policy,
                 presented: PresentedHostKey::default(),
+                session_ended: tokio::sync::watch::channel(false).0,
             };
             assert!(!handler.check_server_key(&offered).await.unwrap());
         }
@@ -2161,6 +2264,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         let handler = TunnelClientHandler {
             policy: HostKeyPolicy::Pinned(fingerprint),
             presented: PresentedHostKey::default(),
+            session_ended: tokio::sync::watch::channel(false).0,
         };
         let mut handle = russh::client::connect(
             Arc::new(russh::client::Config::default()),
@@ -2333,5 +2437,294 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         );
         assert!(!dir.starts_with(long_tmpdir));
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    /// A TCP relay in front of `target_port`, for tests that watch or freeze a
+    /// bastion's connection. It reports (on the returned channel) when the
+    /// client closes its side. While `frozen` is set it forwards nothing in
+    /// either direction but keeps both sockets open, like a bastion that has
+    /// stopped answering.
+    async fn relay(
+        target_port: u16,
+        frozen: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (u16, tokio::sync::oneshot::Receiver<()>) {
+        use std::sync::atomic::Ordering;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(("127.0.0.1", target_port))
+                .await
+                .unwrap();
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            let up_frozen = frozen.clone();
+            let up = tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match client_read.read(&mut buf).await {
+                        Ok(0) | Err(_) => {
+                            let _ = closed_tx.send(());
+                            return;
+                        }
+                        Ok(n) => {
+                            if !up_frozen.load(Ordering::SeqCst) {
+                                let _ = server_write.write_all(&buf[..n]).await;
+                            }
+                        }
+                    }
+                }
+            });
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = server_read.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if !frozen.load(Ordering::SeqCst) {
+                    let _ = client_write.write_all(&buf[..n]).await;
+                }
+            }
+            let _ = up.await;
+        });
+        (port, closed_rx)
+    }
+
+    #[tokio::test]
+    async fn connect_closes_a_connection_that_stalls_after_the_banner() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Sends its banner, then never completes key exchange. It ends when
+        // the client closes the socket.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"SSH-2.0-stall\r\n").await.unwrap();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let config = tunnel_config(
+            port,
+            ENCRYPTED_ED25519_KEY,
+            Some("hunter42"),
+            Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()),
+        );
+        let err = SshTunnel::connect_within(
+            &config,
+            "db.example.test",
+            5432,
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .err()
+        .expect("a stalled handshake must fail");
+        // The outer timeout and russh's inactivity timeout are the same length;
+        // either ends the connect first, so the message is not pinned.
+        assert!(
+            err.to_string().contains("timed out") || err.to_string().contains("SSH connection"),
+            "got: {err}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("the client must close the stalled connection")
+            .unwrap();
+    }
+
+    /// Authentication was already cleaned up before KYO-1026 (dropping the
+    /// handle ends the session); this covers the ticket's "any stage".
+    #[tokio::test]
+    async fn connect_closes_a_connection_whose_authentication_stalls() {
+        let key = SshTunnel::parse_private_key(ENCRYPTED_ED25519_KEY, Some("hunter42")).unwrap();
+        let (bastion_port, fingerprint, server) =
+            start_test_bastion("127.0.0.1:9".parse().unwrap(), key, true).await;
+        let (port, closed) = relay(bastion_port, Arc::default()).await;
+        let config = tunnel_config(
+            port,
+            ENCRYPTED_ED25519_KEY,
+            Some("hunter42"),
+            Some(fingerprint),
+        );
+        let err = SshTunnel::connect_within(
+            &config,
+            "db.example.test",
+            5432,
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .expect("stalled authentication must fail");
+        assert!(
+            err.to_string().contains("timed out") || err.to_string().contains("SSH authentication"),
+            "got: {err}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), closed)
+            .await
+            .expect("the client must close the connection")
+            .unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn a_tunnel_session_is_kept_alive_and_bounded_by_the_connect_timeout() {
+        let config = tunnel_session_config(std::time::Duration::from_secs(30));
+        assert_eq!(
+            config.inactivity_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            config.keepalive_interval,
+            Some(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(config.keepalive_max, KEEPALIVE_MAX_MISSED);
+        // A handshake-only connection sends no keepalives.
+        assert_eq!(
+            session_config(std::time::Duration::from_secs(30)).keepalive_interval,
+            None
+        );
+    }
+
+    /// A TCP server that echoes what it reads; returns its address.
+    async fn echo_server() -> SocketAddr {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn an_idle_tunnel_outlives_the_inactivity_timeout() {
+        use tokio::io::AsyncWriteExt;
+        let key = SshTunnel::parse_private_key(ENCRYPTED_ED25519_KEY, Some("hunter42")).unwrap();
+        let (port, fingerprint, server) = start_test_bastion(echo_server().await, key, false).await;
+        let config = tunnel_config(
+            port,
+            ENCRYPTED_ED25519_KEY,
+            Some("hunter42"),
+            Some(fingerprint),
+        );
+        // 1.2 s of silence would end a session without keepalives; the tunnel
+        // idles for more than twice that.
+        let mut tunnel = SshTunnel::connect_within(
+            &config,
+            "db.example.test",
+            5432,
+            std::time::Duration::from_millis(1200),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+
+        let mut client = tokio::net::TcpStream::connect(tunnel.local_addr)
+            .await
+            .unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_exact(&mut reply),
+        )
+        .await
+        .expect("an idle tunnel must still forward")
+        .unwrap();
+        assert_eq!(&reply, b"ping");
+        tunnel.close().await;
+        server.abort();
+    }
+
+    /// Wait until connecting to `addr` is refused.
+    async fn wait_until_refused(addr: SocketAddr) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tokio::net::TcpStream::connect(addr).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("nothing may keep listening once the session ended");
+    }
+
+    #[tokio::test]
+    async fn a_bastion_that_stops_answering_tears_the_whole_tunnel_down() {
+        use tokio::io::AsyncWriteExt;
+        let key = SshTunnel::parse_private_key(ENCRYPTED_ED25519_KEY, Some("hunter42")).unwrap();
+        let (bastion_port, fingerprint, server) =
+            start_test_bastion(echo_server().await, key, false).await;
+        let frozen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (port, closed) = relay(bastion_port, frozen.clone()).await;
+        let config = tunnel_config(
+            port,
+            ENCRYPTED_ED25519_KEY,
+            Some("hunter42"),
+            Some(fingerprint),
+        );
+        let mut tunnel = SshTunnel::connect_within(
+            &config,
+            "db.example.test",
+            5432,
+            std::time::Duration::from_millis(600),
+        )
+        .await
+        .unwrap();
+        let local = tunnel.local_addr;
+        let proxy = tunnel.bind_http_proxy().await.unwrap();
+        #[cfg(unix)]
+        let socket = tunnel.bind_unix_socket(5432).await.unwrap();
+
+        // An active forward works before the bastion stops answering.
+        let mut active = tokio::net::TcpStream::connect(local).await.unwrap();
+        active.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        active.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+
+        // The bastion stops answering but keeps the connection open.
+        frozen.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), closed)
+            .await
+            .expect("the tunnel must close the connection to a bastion that stopped answering")
+            .unwrap();
+        // The active forward is dropped, not left hanging.
+        let mut byte = [0u8; 1];
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), active.read(&mut byte))
+            .await
+            .expect("an active forward must be closed");
+        assert!(matches!(ended, Ok(0) | Err(_)), "got {ended:?}");
+        // The local port, the HTTP proxy and the Unix socket relay all stop.
+        wait_until_refused(local).await;
+        wait_until_refused(proxy).await;
+        #[cfg(unix)]
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tokio::net::UnixStream::connect(&socket).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the Unix socket relay must stop");
+        // Closing a tunnel whose session already ended still finishes and
+        // removes the socket directory.
+        tokio::time::timeout(std::time::Duration::from_secs(5), tunnel.close())
+            .await
+            .expect("close must finish");
+        #[cfg(unix)]
+        assert!(!socket.exists());
+        server.abort();
     }
 }
