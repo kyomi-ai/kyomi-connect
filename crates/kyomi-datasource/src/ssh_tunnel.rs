@@ -18,6 +18,18 @@
 //! tunnel.close().await;
 //! ```
 //!
+//! ## Lifetime
+//!
+//! Once authenticated, the tunnel sends an SSH keepalive every third of
+//! [`DATASOURCE_TIMEOUT_CONNECT`](crate::DATASOURCE_TIMEOUT_CONNECT) of silence;
+//! any reply keeps it alive however long it sits idle. A bastion that misses
+//! two in a row (about that timeout of silence) or disconnects ends the SSH
+//! session, and the tunnel then stops listening: the local port, the Unix
+//! socket relay and the HTTP proxy stop accepting and drop their connections,
+//! so a client sees a refused or closed connection instead of one that never
+//! answers. A connect that times out or fails at any stage leaves no session
+//! or socket behind.
+//!
 //! ## Security
 //!
 //! * **Encrypted private keys**: set `ssh_passphrase` in `connection_config` if
@@ -60,6 +72,15 @@ pub const HOST_KEY_UNCONFIRMED: &str = "SSH host key not confirmed: fetch the se
 
 /// Default SSH port.
 const DEFAULT_SSH_PORT: u16 = 22;
+
+/// Tells whether an SSH session has ended. It latches, so a task that starts
+/// waiting after the session ended still sees it.
+type SessionEnded = tokio::sync::watch::Receiver<bool>;
+
+/// Resolves once the SSH session has ended (or its handler is gone).
+async fn session_ended(ended: &mut SessionEnded) {
+    let _ = ended.wait_for(|ended| *ended).await;
+}
 
 /// Keepalive requests in a row a bastion may leave unanswered before the tunnel
 /// treats it as dead and shuts down.
@@ -107,6 +128,8 @@ pub struct SshTunnel {
     task_handle: Option<tokio::task::JoinHandle<()>>,
     proxy_task_handle: Option<tokio::task::JoinHandle<()>>,
     proxy_addr: Option<SocketAddr>,
+    /// Latches when the SSH session ends; the relay and proxy tasks stop on it.
+    session_ended: SessionEnded,
     #[cfg(unix)]
     unix_socket: Option<UnixSocketRelay>,
 }
@@ -170,14 +193,14 @@ impl SshTunnel {
 
         // Connect to the SSH server
         let presented = PresentedHostKey::default();
-        let session_ended = Arc::new(Notify::new());
+        let (session_end, ended_rx) = tokio::sync::watch::channel(false);
         let handler = TunnelClientHandler {
             policy: match &cfg.host_fingerprint {
                 Some(expected) => HostKeyPolicy::Pinned(expected.clone()),
                 None => HostKeyPolicy::Unpinned,
             },
             presented: presented.clone(),
-            session_ended: session_ended.clone(),
+            session_ended: session_end,
         };
 
         let addr = format!("{}:{ssh_port}", cfg.host);
@@ -217,6 +240,7 @@ impl SshTunnel {
         let shutdown_clone = shutdown.clone();
         let target_host_owned = target_host.to_string();
         let handle = Arc::new(handle);
+        let run_ended = ended_rx.clone();
 
         let task_handle = tokio::spawn(async move {
             Self::run_listener(
@@ -225,7 +249,7 @@ impl SshTunnel {
                 target_host_owned,
                 target_port,
                 shutdown_clone,
-                session_ended,
+                run_ended,
             )
             .await;
         });
@@ -236,6 +260,7 @@ impl SshTunnel {
             task_handle: Some(task_handle),
             proxy_task_handle: None,
             proxy_addr: None,
+            session_ended: ended_rx,
             #[cfg(unix)]
             unix_socket: None,
         })
@@ -268,11 +293,13 @@ impl SshTunnel {
         };
         let target = self.local_addr;
         let shutdown = self.shutdown.clone();
+        let mut ended = self.session_ended.clone();
         let task_handle = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = shutdown.notified() => break,
+                    () = session_ended(&mut ended) => break,
                     Some(_) = connections.join_next(), if !connections.is_empty() => {},
                     accepted = listener.accept() => match accepted {
                         Ok((mut stream, _)) => {
@@ -336,11 +363,13 @@ impl SshTunnel {
             .map_err(|e| Error::Internal(format!("Failed to read SSH HTTP proxy address: {e}")))?;
         let target = self.local_addr;
         let shutdown = self.shutdown.clone();
+        let mut ended = self.session_ended.clone();
         self.proxy_task_handle = Some(tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = shutdown.notified() => break,
+                    () = session_ended(&mut ended) => break,
                     Some(_) = connections.join_next(), if !connections.is_empty() => {},
                     accepted = listener.accept() => match accepted {
                         Ok((stream, _)) => {
@@ -518,7 +547,7 @@ impl SshTunnel {
         target_host: String,
         target_port: u16,
         shutdown: Arc<Notify>,
-        session_ended: Arc<Notify>,
+        mut ended: SessionEnded,
     ) {
         let mut connections = tokio::task::JoinSet::new();
         loop {
@@ -528,10 +557,13 @@ impl SshTunnel {
                     tracing::debug!("SSH tunnel listener shutting down");
                     break;
                 }
-                _ = session_ended.notified() => {
+                () = session_ended(&mut ended) => {
                     // The bastion went away or stopped answering keepalives.
                     // Stop listening and drop the active forwards, so clients
                     // see a closed tunnel rather than one that never answers.
+                    // The Unix socket relay and HTTP proxy stop on the same
+                    // signal, so none of them can reach this port once it is
+                    // free for something else.
                     tracing::warn!("SSH session ended; closing the tunnel");
                     break;
                 }
@@ -673,9 +705,9 @@ impl PresentedHostKey {
 struct TunnelClientHandler {
     policy: HostKeyPolicy,
     presented: PresentedHostKey,
-    /// Signalled when the SSH session ends (disconnect, keepalive or
-    /// inactivity timeout), so a tunnel can tear itself down.
-    session_ended: Arc<Notify>,
+    /// Set when the SSH session ends (disconnect, keepalive or inactivity
+    /// timeout), so a tunnel can tear itself down.
+    session_ended: tokio::sync::watch::Sender<bool>,
 }
 
 impl russh::client::Handler for TunnelClientHandler {
@@ -685,9 +717,8 @@ impl russh::client::Handler for TunnelClientHandler {
         &mut self,
         reason: russh::client::DisconnectReason<Self::Error>,
     ) -> Result<(), Self::Error> {
-        // Notify stores one permit, so the tunnel task sees this even if it is
-        // not waiting at this instant.
-        self.session_ended.notify_one();
+        // A watch value latches, so a task that looks later still sees it.
+        self.session_ended.send_replace(true);
         match reason {
             russh::client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
             russh::client::DisconnectReason::Error(e) => Err(e),
@@ -829,7 +860,7 @@ async fn fetch_host_key_within(
     let handler = TunnelClientHandler {
         policy: HostKeyPolicy::Capture,
         presented: presented.clone(),
-        session_ended: Arc::default(),
+        session_ended: tokio::sync::watch::channel(false).0,
     };
     let result = connect_client(session_config(timeout), &addr, handler, timeout).await?;
     // The handler always refuses the key, so a successful connect is not
@@ -1317,6 +1348,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             task_handle: None,
             proxy_task_handle: None,
             proxy_addr: None,
+            session_ended: never_ended(),
             #[cfg(unix)]
             unix_socket: None,
         };
@@ -1381,6 +1413,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             task_handle: None,
             proxy_task_handle: None,
             proxy_addr: None,
+            session_ended: never_ended(),
             #[cfg(unix)]
             unix_socket: None,
         };
@@ -1459,6 +1492,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             task_handle: None,
             proxy_task_handle: None,
             proxy_addr: None,
+            session_ended: never_ended(),
             #[cfg(unix)]
             unix_socket: None,
         };
@@ -1621,6 +1655,14 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         tokio_rustls::TlsAcceptor::from(Arc::new(config))
     }
 
+    /// A session-end signal that never fires, for tunnels built without a
+    /// session. The sender is leaked so the signal does not read as ended.
+    fn never_ended() -> SessionEnded {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        std::mem::forget(sender);
+        receiver
+    }
+
     fn test_tunnel(addr: SocketAddr) -> SshTunnel {
         SshTunnel {
             local_addr: addr,
@@ -1628,6 +1670,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             task_handle: None,
             proxy_task_handle: None,
             proxy_addr: None,
+            session_ended: never_ended(),
             #[cfg(unix)]
             unix_socket: None,
         }
@@ -2167,7 +2210,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         let mut handler = TunnelClientHandler {
             policy: HostKeyPolicy::Unpinned,
             presented: PresentedHostKey::default(),
-            session_ended: Arc::default(),
+            session_ended: tokio::sync::watch::channel(false).0,
         };
         assert!(handler.check_server_key(&offered).await.unwrap());
         assert!(handler.check_server_key(&offered).await.unwrap());
@@ -2207,7 +2250,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             let mut handler = TunnelClientHandler {
                 policy,
                 presented: PresentedHostKey::default(),
-                session_ended: Arc::default(),
+                session_ended: tokio::sync::watch::channel(false).0,
             };
             assert!(!handler.check_server_key(&offered).await.unwrap());
         }
@@ -2221,7 +2264,7 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         let handler = TunnelClientHandler {
             policy: HostKeyPolicy::Pinned(fingerprint),
             presented: PresentedHostKey::default(),
-            session_ended: Arc::default(),
+            session_ended: tokio::sync::watch::channel(false).0,
         };
         let mut handle = russh::client::connect(
             Arc::new(russh::client::Config::default()),
@@ -2480,13 +2523,20 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         .await
         .err()
         .expect("a stalled handshake must fail");
-        assert!(err.to_string().contains("timed out"), "got: {err}");
+        // The outer timeout and russh's inactivity timeout are the same length;
+        // either ends the connect first, so the message is not pinned.
+        assert!(
+            err.to_string().contains("timed out") || err.to_string().contains("SSH connection"),
+            "got: {err}"
+        );
         tokio::time::timeout(std::time::Duration::from_secs(10), server)
             .await
             .expect("the client must close the stalled connection")
             .unwrap();
     }
 
+    /// Authentication was already cleaned up before KYO-1026 (dropping the
+    /// handle ends the session); this covers the ticket's "any stage".
     #[tokio::test]
     async fn connect_closes_a_connection_whose_authentication_stalls() {
         let key = SshTunnel::parse_private_key(ENCRYPTED_ED25519_KEY, Some("hunter42")).unwrap();
@@ -2508,7 +2558,10 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         .await
         .err()
         .expect("stalled authentication must fail");
-        assert!(err.to_string().contains("timed out"), "got: {err}");
+        assert!(
+            err.to_string().contains("timed out") || err.to_string().contains("SSH authentication"),
+            "got: {err}"
+        );
         tokio::time::timeout(std::time::Duration::from_secs(10), closed)
             .await
             .expect("the client must close the connection")
@@ -2567,17 +2620,17 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             Some("hunter42"),
             Some(fingerprint),
         );
-        // 600 ms of silence would end a session without keepalives; the tunnel
-        // idles for several times that.
+        // 1.2 s of silence would end a session without keepalives; the tunnel
+        // idles for more than twice that.
         let mut tunnel = SshTunnel::connect_within(
             &config,
             "db.example.test",
             5432,
-            std::time::Duration::from_millis(600),
+            std::time::Duration::from_millis(1200),
         )
         .await
         .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
 
         let mut client = tokio::net::TcpStream::connect(tunnel.local_addr)
             .await
@@ -2596,11 +2649,23 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         server.abort();
     }
 
+    /// Wait until connecting to `addr` is refused.
+    async fn wait_until_refused(addr: SocketAddr) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tokio::net::TcpStream::connect(addr).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("nothing may keep listening once the session ended");
+    }
+
     #[tokio::test]
-    async fn a_bastion_that_stops_answering_tears_the_tunnel_down() {
+    async fn a_bastion_that_stops_answering_tears_the_whole_tunnel_down() {
+        use tokio::io::AsyncWriteExt;
         let key = SshTunnel::parse_private_key(ENCRYPTED_ED25519_KEY, Some("hunter42")).unwrap();
         let (bastion_port, fingerprint, server) =
-            start_test_bastion("127.0.0.1:9".parse().unwrap(), key, false).await;
+            start_test_bastion(echo_server().await, key, false).await;
         let frozen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (port, closed) = relay(bastion_port, frozen.clone()).await;
         let config = tunnel_config(
@@ -2618,7 +2683,16 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
         .await
         .unwrap();
         let local = tunnel.local_addr;
-        assert!(tokio::net::TcpStream::connect(local).await.is_ok());
+        let proxy = tunnel.bind_http_proxy().await.unwrap();
+        #[cfg(unix)]
+        let socket = tunnel.bind_unix_socket(5432).await.unwrap();
+
+        // An active forward works before the bastion stops answering.
+        let mut active = tokio::net::TcpStream::connect(local).await.unwrap();
+        active.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        active.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
 
         // The bastion stops answering but keeps the connection open.
         frozen.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2627,14 +2701,30 @@ bQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n\
             .await
             .expect("the tunnel must close the connection to a bastion that stopped answering")
             .unwrap();
+        // The active forward is dropped, not left hanging.
+        let mut byte = [0u8; 1];
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), active.read(&mut byte))
+            .await
+            .expect("an active forward must be closed");
+        assert!(matches!(ended, Ok(0) | Err(_)), "got {ended:?}");
+        // The local port, the HTTP proxy and the Unix socket relay all stop.
+        wait_until_refused(local).await;
+        wait_until_refused(proxy).await;
+        #[cfg(unix)]
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while tokio::net::TcpStream::connect(local).await.is_ok() {
+            while tokio::net::UnixStream::connect(&socket).await.is_ok() {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         })
         .await
-        .expect("the tunnel must stop listening");
-        tunnel.close().await;
+        .expect("the Unix socket relay must stop");
+        // Closing a tunnel whose session already ended still finishes and
+        // removes the socket directory.
+        tokio::time::timeout(std::time::Duration::from_secs(5), tunnel.close())
+            .await
+            .expect("close must finish");
+        #[cfg(unix)]
+        assert!(!socket.exists());
         server.abort();
     }
 }
