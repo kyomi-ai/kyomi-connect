@@ -651,9 +651,10 @@ pub(crate) fn mysql_row_to_arrow(
                 }
             }
             SimpleType::TimestampTz => {
-                // MySQL TIMESTAMP is stored as UTC; sqlx decodes as NaiveDateTime
-                if let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveDateTime>, _>(idx) {
-                    builder.append_datetime_utc(idx, v.and_utc());
+                // MySQL sends TIMESTAMP in the session time zone, which sqlx sets
+                // to UTC, and sqlx reads that column type only as `DateTime<Utc>`.
+                if let Ok(Some(v)) = row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(idx) {
+                    builder.append_datetime_utc(idx, v);
                 } else {
                     builder.append_null(idx);
                 }
