@@ -233,6 +233,45 @@ async fn an_altered_composite_type_is_never_read_as_the_old_one() {
     }
 }
 
+/// A query nesting a `tsquery` 20,000 operators deep.
+const DEEP_TSQUERY: &str = "(WITH RECURSIVE t(i, q) AS (SELECT 1, 'a'::tsquery UNION ALL \
+     SELECT i + 1, !! q FROM t WHERE i < 20000) SELECT q FROM t WHERE i = 20000)";
+
+#[tokio::test]
+#[ignore]
+async fn a_deep_tsquery_shows_as_psql_does() {
+    let db = postgres().await;
+    let db = db.as_ref();
+    let words = "(SELECT string_agg('w' || i, ' ') FROM generate_series(1, 300) i)";
+    // PostgreSQL's own `::text` runs out of stack at this depth.
+    let shown = cell(db, DEEP_TSQUERY).await;
+    assert_eq!(shown, Ok(Some(format!("{}'a'", "!".repeat(19_999)))));
+    for expression in [
+        format!("plainto_tsquery('simple', {words})"),
+        format!("phraseto_tsquery('simple', {words})"),
+        "'a <-> (b <-> c)'::tsquery".to_string(),
+        "'(a | b) & !(c <-> (d | e)) | !!f'::tsquery".to_string(),
+        "'a & (b | c & (d | !e)) <2> (f <-> g)'::tsquery".to_string(),
+    ] {
+        let psql = cell(db, &format!("({expression})::text")).await.unwrap();
+        assert_eq!(cell(db, &expression).await, Ok(psql), "{expression}");
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_value_nested_too_deep_fails_naming_the_column() {
+    let db = postgres().await;
+    let db = db.as_ref();
+    let nested = |levels: usize| format!("{}1{}", "ROW(".repeat(levels), ")".repeat(levels));
+    // Fifteen records and the number inside them are sixteen levels.
+    let psql = cell(db, &format!("({})::text", nested(15))).await.unwrap();
+    assert_eq!(cell(db, &nested(15)).await, Ok(psql));
+    let error = cell(db, &nested(16)).await.unwrap_err();
+    assert!(error.contains("column \"v\""), "{error}");
+    assert!(error.contains("text"), "{error}");
+}
+
 #[tokio::test]
 #[ignore]
 async fn a_multirange_fails_saying_what_to_do() {

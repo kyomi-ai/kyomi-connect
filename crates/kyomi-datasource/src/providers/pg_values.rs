@@ -22,6 +22,12 @@ const EPOCH_DAYS: i32 = 10_957;
 /// The same span in microseconds.
 const EPOCH_MICROS: i64 = EPOCH_DAYS as i64 * 86_400_000_000;
 
+/// How many values deep records, composites, arrays and ranges may nest,
+/// counting the innermost. Each level quotes the text of the one inside it,
+/// doubling its quotes and backslashes, so the text of a nested value doubles
+/// with every level and a few dozen levels would take all the memory there is.
+const MAX_DEPTH: u8 = 16;
+
 /// The column type of a PostgreSQL column. A domain is its base type.
 pub(crate) fn column_type(info: &PgTypeInfo) -> SimpleType {
     match info.kind() {
@@ -122,41 +128,48 @@ fn append_bytes(
             if info.name() == "VOID" {
                 builder.append_null(idx);
             } else {
-                builder.append_string(idx, &text(info, bytes)?);
+                builder.append_string(idx, &text(info, bytes, MAX_DEPTH)?);
             }
         }
     }
     Some(())
 }
 
-/// The `psql` text of a value of the type `info` describes.
-fn text(info: &PgTypeInfo, bytes: &[u8]) -> Option<String> {
+/// The `psql` text of a value of the type `info` describes, `None` also when it
+/// nests more than `levels` deep.
+fn text(info: &PgTypeInfo, bytes: &[u8], levels: u8) -> Option<String> {
+    let levels = levels.checked_sub(1)?;
     match info.kind() {
-        PgTypeKind::Domain(base) => text(base, bytes),
+        PgTypeKind::Domain(base) => text(base, bytes, levels),
         PgTypeKind::Enum(_) => utf8(bytes),
         PgTypeKind::Array(element) => {
             let delimiter = if element.name() == "BOX" { ';' } else { ',' };
-            array(bytes, delimiter, |_, item| text(element, item))
+            array(bytes, delimiter, |_, item| text(element, item, levels))
         }
-        PgTypeKind::Range(element) => range(bytes, |item| text(element, item)),
+        PgTypeKind::Range(element) => range(bytes, |item| text(element, item, levels)),
         // The fields are as this connection first read them. A field whose type
         // has changed since is refused rather than read as the old one.
         PgTypeKind::Composite(fields) => record(bytes, |i, oid, item| {
             let field = &fields.get(i)?.1;
-            (field.oid()?.0 == oid).then(|| text(field, item)).flatten()
+            (field.oid()?.0 == oid)
+                .then(|| text(field, item, levels))
+                .flatten()
         }),
-        PgTypeKind::Simple | PgTypeKind::Pseudo => named_text(info.name(), bytes),
+        PgTypeKind::Simple | PgTypeKind::Pseudo => named_text(info.name(), bytes, levels + 1),
     }
 }
 
 /// The text of a built-in or extension type, known by its name.
-fn named_text(name: &str, bytes: &[u8]) -> Option<String> {
+fn named_text(name: &str, bytes: &[u8], levels: u8) -> Option<String> {
+    let levels = levels.checked_sub(1)?;
     // An extension outside the search path is reported with its schema.
     let name = name.rsplit('.').next().unwrap_or(name).to_ascii_uppercase();
     let name = name.as_str();
     if let Some(element) = name.strip_suffix("[]") {
         let delimiter = if element == "BOX" { ';' } else { ',' };
-        return array(bytes, delimiter, |_, item| named_text(element, item));
+        return array(bytes, delimiter, |_, item| {
+            named_text(element, item, levels)
+        });
     }
     let mut r = Reader(bytes);
     let out = match name {
@@ -194,7 +207,7 @@ fn named_text(name: &str, bytes: &[u8]) -> Option<String> {
             let micros = r.i64()?;
             // Seconds west of UTC.
             let zone = r.i32()?;
-            format!("{}{}", time_text(micros), offset_text(-zone))
+            format!("{}{}", time_text(micros), offset_text(zone.checked_neg()?))
         }
         "TIMESTAMP" => timestamp_text(r.i64()?, "")?,
         "TIMESTAMPTZ" => timestamp_text(r.i64()?, "+00")?,
@@ -257,7 +270,7 @@ fn named_text(name: &str, bytes: &[u8]) -> Option<String> {
         "TSQUERY" => tsquery(&mut r)?,
         "HSTORE" => hstore(&mut r)?,
         "VECTOR" => vector(&mut r)?,
-        "RECORD" => record(bytes, |_, oid, item| builtin_text(oid, item))?,
+        "RECORD" => record(bytes, |_, oid, item| builtin_text(oid, item, levels))?,
         _ => return None,
     };
     Some(out)
@@ -317,18 +330,18 @@ const BUILTIN_TYPES: &[(&str, u32, u32)] = &[
 ];
 
 /// The text of a value an anonymous record refers to by OID.
-fn builtin_text(oid: u32, bytes: &[u8]) -> Option<String> {
+fn builtin_text(oid: u32, bytes: &[u8], levels: u8) -> Option<String> {
     match oid {
         705 => utf8(bytes),
-        2249 => named_text("RECORD", bytes),
+        2249 => named_text("RECORD", bytes, levels),
         _ => {
             let &(name, scalar, _) = BUILTIN_TYPES
                 .iter()
                 .find(|(_, scalar, array)| oid == *scalar || oid == *array)?;
             if oid == scalar {
-                named_text(name, bytes)
+                named_text(name, bytes, levels)
             } else {
-                named_text(&format!("{name}[]"), bytes)
+                named_text(&format!("{name}[]"), bytes, levels)
             }
         }
     }
@@ -658,6 +671,10 @@ fn array(
     if dims.is_empty() {
         return Some("{}".to_string());
     }
+    // PostgreSQL sends an empty array with no dimensions.
+    if dims.iter().any(|(len, _)| *len == 0) {
+        return None;
+    }
     let total = dims
         .iter()
         .try_fold(1usize, |total, (len, _)| total.checked_mul(*len))?;
@@ -743,16 +760,29 @@ fn tsvector(r: &mut Reader<'_>) -> Option<String> {
     Some(lexemes.join(" "))
 }
 
-/// A `tsquery` is sent in prefix order, each operator followed by its right
-/// operand and then its left one.
-fn tsquery(r: &mut Reader<'_>) -> Option<String> {
-    if r.i32()? == 0 {
-        return Some(String::new());
-    }
-    tsquery_node(r, 0, false)
+/// A node of a `tsquery`, with its operands held by position.
+enum QueryNode {
+    Word(String),
+    Not,
+    Binary {
+        /// Binding strength: or, and, phrase, not.
+        priority: u8,
+        symbol: String,
+        phrase: bool,
+    },
 }
 
-fn tsquery_node(r: &mut Reader<'_>, parent: u8, right_of_phrase: bool) -> Option<String> {
+/// What is left to write of a `tsquery`.
+enum QueryPart<'a> {
+    Node {
+        at: usize,
+        parent: u8,
+        right_of_phrase: bool,
+    },
+    Text(&'a str),
+}
+
+fn tsquery_node(r: &mut Reader<'_>) -> Option<QueryNode> {
     match r.u8()? {
         1 => {
             let weights = r.u8()?;
@@ -770,13 +800,11 @@ fn tsquery_node(r: &mut Reader<'_>, parent: u8, right_of_phrase: bool) -> Option
                     }
                 }
             }
-            Some(out)
+            Some(QueryNode::Word(out))
         }
         2 => {
-            let operator = r.u8()?;
-            // Binding strength: or, and, phrase, not.
-            let (priority, symbol) = match operator {
-                1 => (4, "!".to_string()),
+            let (priority, symbol) = match r.u8()? {
+                1 => return Some(QueryNode::Not),
                 2 => (2, " & ".to_string()),
                 3 => (1, " | ".to_string()),
                 4 => match r.i16()? {
@@ -785,22 +813,97 @@ fn tsquery_node(r: &mut Reader<'_>, parent: u8, right_of_phrase: bool) -> Option
                 },
                 _ => return None,
             };
-            if operator == 1 {
-                let operand = tsquery_node(r, priority, false)?;
-                return Some(format!("!{operand}"));
-            }
-            let phrase = operator == 4;
-            let right = tsquery_node(r, priority, phrase)?;
-            let left = tsquery_node(r, priority, false)?;
-            let out = format!("{left}{symbol}{right}");
-            Some(if priority < parent || (phrase && right_of_phrase) {
-                format!("( {out} )")
-            } else {
-                out
+            Some(QueryNode::Binary {
+                priority,
+                symbol,
+                phrase: priority == 3,
             })
         }
         _ => None,
     }
+}
+
+/// A `tsquery` is sent in prefix order, each operator followed by its right
+/// operand and then its left one. A query is as deep as it has terms, so it is
+/// written with a stack of its own and needs no depth limit.
+fn tsquery(r: &mut Reader<'_>) -> Option<String> {
+    let count = r.i32()?;
+    let nodes = (0..count)
+        .map(|_| tsquery_node(r))
+        .collect::<Option<Vec<_>>>()?;
+    if nodes.is_empty() {
+        return Some(String::new());
+    }
+
+    // Where the subtree at each position ends.
+    let mut ends = vec![0; nodes.len()];
+    for at in (0..nodes.len()).rev() {
+        ends[at] = match nodes[at] {
+            QueryNode::Word(_) => at + 1,
+            QueryNode::Not => *ends.get(at + 1)?,
+            QueryNode::Binary { .. } => {
+                let left = *ends.get(at + 1)?;
+                *ends.get(left)?
+            }
+        };
+    }
+    if ends[0] != nodes.len() {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut parts = vec![QueryPart::Node {
+        at: 0,
+        parent: 0,
+        right_of_phrase: false,
+    }];
+    while let Some(part) = parts.pop() {
+        let (at, parent, right_of_phrase) = match part {
+            QueryPart::Text(text) => {
+                out.push_str(text);
+                continue;
+            }
+            QueryPart::Node {
+                at,
+                parent,
+                right_of_phrase,
+            } => (at, parent, right_of_phrase),
+        };
+        match nodes.get(at)? {
+            QueryNode::Word(word) => out.push_str(word),
+            QueryNode::Not => {
+                out.push('!');
+                parts.push(QueryPart::Node {
+                    at: at + 1,
+                    parent: 4,
+                    right_of_phrase: false,
+                });
+            }
+            QueryNode::Binary {
+                priority,
+                symbol,
+                phrase,
+            } => {
+                if *priority < parent || (*phrase && right_of_phrase) {
+                    out.push_str("( ");
+                    parts.push(QueryPart::Text(" )"));
+                }
+                // Last in, first out: left operand, operator, right operand.
+                parts.push(QueryPart::Node {
+                    at: at + 1,
+                    parent: *priority,
+                    right_of_phrase: *phrase,
+                });
+                parts.push(QueryPart::Text(symbol));
+                parts.push(QueryPart::Node {
+                    at: *ends.get(at + 1)?,
+                    parent: *priority,
+                    right_of_phrase: false,
+                });
+            }
+        }
+    }
+    Some(out)
 }
 
 fn hstore(r: &mut Reader<'_>) -> Option<String> {
@@ -831,4 +934,123 @@ fn vector(r: &mut Reader<'_>) -> Option<String> {
         .map(|_| Some(float(f32::from_bits(r.u32()?))))
         .collect::<Option<Vec<_>>>()?;
     Some(format!("[{}]", items.join(",")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The value `bytes` of type `oid` inside `records` anonymous records, as
+    /// PostgreSQL sends it.
+    fn nested_in_records(mut oid: u32, mut bytes: Vec<u8>, records: usize) -> Vec<u8> {
+        for _ in 0..records {
+            let mut outer = 1i32.to_be_bytes().to_vec();
+            outer.extend(oid.to_be_bytes());
+            outer.extend((bytes.len() as i32).to_be_bytes());
+            outer.extend(bytes);
+            (oid, bytes) = (2249, outer);
+        }
+        bytes
+    }
+
+    fn nested_record(records: usize) -> Vec<u8> {
+        nested_in_records(23, 7i32.to_be_bytes().to_vec(), records)
+    }
+
+    /// An array of the one element `item`.
+    fn array_of(oid: u32, item: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for word in [1, 0, oid as i32, 1, 1, item.len() as i32] {
+            bytes.extend(word.to_be_bytes());
+        }
+        bytes.extend(item);
+        bytes
+    }
+
+    /// An `int4[]` of one element, with the given dimension lengths.
+    fn int_array(dimensions: &[i32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for word in [dimensions.len() as i32, 0, 23] {
+            bytes.extend(word.to_be_bytes());
+        }
+        for length in dimensions {
+            bytes.extend(length.to_be_bytes());
+            bytes.extend(1i32.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn records_nest_only_so_deep() {
+        let levels = usize::from(MAX_DEPTH);
+        // The number inside is a level of its own.
+        assert!(named_text("RECORD", &nested_record(levels - 1), MAX_DEPTH).is_some());
+        assert_eq!(
+            named_text("RECORD", &nested_record(levels), MAX_DEPTH),
+            None
+        );
+        assert_eq!(
+            named_text("RECORD", &nested_record(100_000), MAX_DEPTH),
+            None
+        );
+    }
+
+    #[test]
+    fn arrays_and_records_share_the_limit() {
+        // An array of records around an array of numbers: two arrays and the
+        // number are three levels.
+        let mixed = |records| {
+            let numbers = array_of(23, &7i32.to_be_bytes());
+            array_of(2249, &nested_in_records(1007, numbers, records))
+        };
+        let records = usize::from(MAX_DEPTH) - 3;
+        assert!(named_text("RECORD[]", &mixed(records), MAX_DEPTH).is_some());
+        assert_eq!(named_text("RECORD[]", &mixed(records + 1), MAX_DEPTH), None);
+    }
+
+    #[test]
+    fn arrays_and_ranges_count_as_levels() {
+        let int = PgTypeInfo::with_name("INT4");
+        assert_eq!(text(&int, &7i32.to_be_bytes(), 0), None);
+        let mut array = int_array(&[1]);
+        array.extend(4i32.to_be_bytes());
+        array.extend(7i32.to_be_bytes());
+        assert_eq!(named_text("INT4[]", &array, 2).as_deref(), Some("{7}"));
+        assert_eq!(named_text("INT4[]", &array, 1), None);
+    }
+
+    #[test]
+    fn an_array_with_an_empty_dimension_is_refused() {
+        for dimensions in [&[0][..], &[2, 0], &[0, 2]] {
+            assert_eq!(
+                named_text("INT4[]", &int_array(dimensions), MAX_DEPTH),
+                None
+            );
+        }
+        assert_eq!(
+            named_text("INT4[]", &int_array(&[]), MAX_DEPTH).as_deref(),
+            Some("{}")
+        );
+    }
+
+    #[test]
+    fn a_truncated_or_malformed_tsquery_is_refused() {
+        // `'a' & 'b'`: the operator, then its right and left operands.
+        let mut bytes = 3i32.to_be_bytes().to_vec();
+        bytes.extend([2, 2, 1, 0, 0, b'b', 0, 1, 0, 0, b'a', 0]);
+        assert_eq!(
+            named_text("TSQUERY", &bytes, MAX_DEPTH).as_deref(),
+            Some("'a' & 'b'")
+        );
+        for length in 0..bytes.len() {
+            assert_eq!(named_text("TSQUERY", &bytes[..length], MAX_DEPTH), None);
+        }
+        // An operator without its operands, and a node no operator takes.
+        for bytes in [
+            &[0, 0, 0, 1, 2, 2][..],
+            &[0, 0, 0, 2, 1, 0, 0, b'a', 0, 1, 0, 0, b'b', 0],
+        ] {
+            assert_eq!(named_text("TSQUERY", bytes, MAX_DEPTH), None);
+        }
+    }
 }

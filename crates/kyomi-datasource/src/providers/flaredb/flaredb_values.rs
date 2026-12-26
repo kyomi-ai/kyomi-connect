@@ -134,6 +134,9 @@ fn json(array: &ArrayRef, row: usize) -> Result<Value, ArrowError> {
                     .map(|i| {
                         let key = match json(keys, i)? {
                             Value::String(key) => key,
+                            // Writing a list or struct key as JSON would escape
+                            // it again at every level of keys inside keys.
+                            Value::Array(_) | Value::Object(_) => display(keys, i)?,
                             other => other.to_string(),
                         };
                         Ok((key, json(values, i)?))
@@ -169,8 +172,9 @@ fn hex(bytes: &[u8]) -> Value {
 #[cfg(test)]
 mod tests {
     use arrow::array::{
-        BinaryArray, Int32Array, ListArray, StringViewArray, StructArray, UnionArray,
+        BinaryArray, Int32Array, ListArray, MapArray, StringViewArray, StructArray, UnionArray,
     };
+    use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::Int32Type;
 
     use super::*;
@@ -231,5 +235,29 @@ mod tests {
         .unwrap();
         let error = displayable(&batch(Arc::new(union))).unwrap_err();
         assert!(error.contains("column \"v\""), "{error}");
+    }
+
+    #[test]
+    fn maps_keyed_by_maps_stay_small() {
+        let mut keys: ArrayRef = Arc::new(StringArray::from(vec!["a\"b"]));
+        for _ in 0..16 {
+            let entries = StructArray::from(vec![
+                (
+                    Arc::new(Field::new("keys", keys.data_type().clone(), false)),
+                    Arc::clone(&keys),
+                ),
+                (
+                    Arc::new(Field::new("values", DataType::Utf8, true)),
+                    Arc::new(StringArray::from(vec!["v"])) as ArrayRef,
+                ),
+            ]);
+            let field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+            let offsets = OffsetBuffer::from_lengths([1]);
+            keys = Arc::new(MapArray::new(field, offsets, entries, None, false));
+        }
+
+        let text = as_text(&keys).unwrap();
+
+        assert!(text.value(0).len() < 2_000, "{}", text.value(0).len());
     }
 }
