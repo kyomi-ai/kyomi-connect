@@ -1453,9 +1453,11 @@ fn parse_snowflake_error_line(error_msg: &str) -> Option<u32> {
 
 /// Convert a Snowflake JSON row directly to Arrow column builders.
 ///
-/// Snowflake returns rows as JSON arrays in the `"data"` field of the response.
-/// Each element in the array corresponds to a column value. Uses [`SimpleType`]
-/// from `columns` to guide type-aware conversion via the shared
+/// Snowflake returns rows as JSON arrays in the `"data"` field of the response,
+/// with every value encoded as a string. Dates, times and timestamps use the
+/// epoch forms documented at
+/// <https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses>;
+/// everything else goes through the shared
 /// [`crate::arrow_builder::json_value_to_arrow`].
 pub(crate) fn snowflake_row_to_arrow(
     row: &[Value],
@@ -1464,9 +1466,83 @@ pub(crate) fn snowflake_row_to_arrow(
 ) {
     for (idx, col) in columns.iter().enumerate() {
         let value = row.get(idx).unwrap_or(&Value::Null);
-        crate::arrow_builder::json_value_to_arrow(value, col.col_type, builder, idx);
+        let appended = value
+            .as_str()
+            .is_some_and(|s| append_snowflake_temporal(s, col.col_type, builder, idx));
+        if !appended {
+            crate::arrow_builder::json_value_to_arrow(value, col.col_type, builder, idx);
+        }
     }
     builder.finish_row();
+}
+
+/// Append a date, time or timestamp written in one of Snowflake's epoch forms.
+///
+/// Returns `false` for any other column or form, leaving it to the caller.
+fn append_snowflake_temporal(
+    value: &str,
+    col_type: crate::provider::SimpleType,
+    builder: &mut crate::arrow_builder::ArrowResultBuilder,
+    col_idx: usize,
+) -> bool {
+    use crate::provider::SimpleType;
+
+    match col_type {
+        // Days since the epoch, e.g. "18262".
+        SimpleType::Date => {
+            let date = value
+                .parse::<i64>()
+                .ok()
+                .and_then(|days| chrono::DateTime::from_timestamp(days.checked_mul(86_400)?, 0));
+            date.map(|d| builder.append_naive_date(col_idx, d.date_naive()))
+                .is_some()
+        }
+        // Seconds since midnight, e.g. "82919.000000000".
+        SimpleType::Time => snowflake_epoch_micros(value)
+            .map(|micros| builder.append_time_micros(col_idx, micros))
+            .is_some(),
+        SimpleType::Timestamp | SimpleType::TimestampTz => {
+            // TIMESTAMP_TZ is followed by its offset in minutes plus 1440. The
+            // epoch value is already the instant, so the offset is not needed.
+            let epoch = match value.split_once(' ') {
+                Some((epoch, offset)) if offset.parse::<u16>().is_ok() => epoch,
+                _ => value,
+            };
+            snowflake_epoch_micros(epoch)
+                .map(|micros| builder.append_timestamp_micros(col_idx, micros))
+                .is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Microseconds in one of Snowflake's epoch strings.
+///
+/// The documentation gives seconds with a decimal fraction
+/// (`"82919.000000000"`) and whole nanoseconds (`"1611871777123456789"`). A
+/// whole number of at most twelve digits reaches past the year 9999 as seconds,
+/// so only a longer one is nanoseconds.
+fn snowflake_epoch_micros(value: &str) -> Option<i64> {
+    let (negative, unsigned) = match value.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, value),
+    };
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    let micros = if fraction.is_empty() && whole.len() > 12 {
+        whole.parse::<i64>().ok()? / 1_000
+    } else {
+        let fraction_micros: i64 = format!("{fraction:0<6}").get(..6)?.parse().ok()?;
+        whole
+            .parse::<i64>()
+            .ok()?
+            .checked_mul(1_000_000)?
+            .checked_add(fraction_micros)?
+    };
+    Some(if negative { -micros } else { micros })
 }
 
 // ---------------------------------------------------------------------------
@@ -1913,6 +1989,64 @@ X1kYRRe1fwgd81FuIxQXGas2WFUVn4QJZfnZMoi466UTw3cEOUrb+a8=
         let mut builder = ArrowResultBuilder::new(&columns);
         snowflake_row_to_arrow(&values, &columns, &mut builder);
         builder.finish().unwrap()
+    }
+
+    fn sf_cell(value: &str, col_type: SimpleType) -> String {
+        let batch = sf_row_to_batch(vec![serde_json::json!(value)], col_type);
+        arrow::util::display::array_value_to_string(batch.column(0), 0).unwrap()
+    }
+
+    /// The forms documented at
+    /// <https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses>.
+    #[test]
+    fn sf_documented_date_and_time_forms_are_read() {
+        assert_eq!(sf_cell("18262", SimpleType::Date), "2020-01-01");
+        assert_eq!(sf_cell("-1", SimpleType::Date), "1969-12-31");
+        assert_eq!(sf_cell("82919.000000000", SimpleType::Time), "23:01:59");
+        assert_eq!(
+            sf_cell("1616173619.000000000", SimpleType::Timestamp),
+            "2021-03-19T17:06:59"
+        );
+        assert_eq!(
+            sf_cell("1611871777123456789", SimpleType::Timestamp),
+            "2021-01-28T22:09:37.123456"
+        );
+        assert_eq!(
+            sf_cell("2021-01-20 12:34:56.03459878", SimpleType::Timestamp),
+            "2021-01-20T12:34:56.034598"
+        );
+        assert_eq!(
+            sf_cell("-1.500000000", SimpleType::Timestamp),
+            "1969-12-31T23:59:58.500"
+        );
+    }
+
+    #[test]
+    fn sf_timestamp_tz_offset_suffix_is_not_part_of_the_instant() {
+        let columns = vec![make_col("col", SimpleType::TimestampTz)];
+        let mut builder = ArrowResultBuilder::new(&columns);
+        snowflake_row_to_arrow(
+            &[serde_json::json!("1616173619.000000000 1500")],
+            &columns,
+            &mut builder,
+        );
+        let batch = builder.finish().unwrap();
+        let micros = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+            .unwrap()
+            .value(0);
+        assert_eq!(micros, 1_616_173_619_000_000);
+    }
+
+    #[test]
+    fn sf_unreadable_date_fails_naming_the_column() {
+        let columns = vec![make_col("col", SimpleType::Date)];
+        let mut builder = ArrowResultBuilder::new(&columns);
+        snowflake_row_to_arrow(&[serde_json::json!("soon")], &columns, &mut builder);
+        let error = builder.finish().unwrap_err().to_string();
+        assert!(error.contains("column \"col\""), "{error}");
     }
 
     #[test]

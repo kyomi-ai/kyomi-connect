@@ -4,12 +4,15 @@
 //! against `test_user`/`test_password`/`test_db` on port 3308 (override with
 //! `KYOMI_TEST_MYSQL_PORT`).
 
+#[path = "value_support/execute.rs"]
+mod execute_support;
 mod value_support;
 
 use arrow::datatypes::{DataType, TimeUnit};
+use execute_support::execute;
 use kyomi_datasource::provider::DatasourceProvider;
 use serde_json::json;
-use value_support::{env_or, execute, provider, read};
+use value_support::{env_or, provider, read};
 
 async fn mysql() -> Box<dyn DatasourceProvider> {
     let port: u16 = env_or("KYOMI_TEST_MYSQL_PORT", "3308").parse().unwrap();
@@ -54,4 +57,75 @@ async fn timestamp_column_shows_its_value() {
             Some("1999-12-31T23:59:59Z".to_string()),
         ]
     );
+}
+
+/// `expression` of a column declared `ddl`, holding `literal` and then NULL.
+async fn shown(
+    db: &dyn DatasourceProvider,
+    table: &str,
+    ddl: &str,
+    literal: &str,
+) -> Vec<Option<String>> {
+    let table = format!("vt_{table}");
+    execute(db, &format!("DROP TABLE IF EXISTS {table}")).await;
+    execute(db, &format!("CREATE TABLE {table} (id INT, v {ddl} NULL)")).await;
+    // A lenient sql_mode lets the zero dates in.
+    execute(
+        db,
+        &format!("INSERT IGNORE INTO {table} VALUES (1, {literal}), (2, NULL)"),
+    )
+    .await;
+    let column = read(db, &format!("SELECT v FROM {table} ORDER BY id"))
+        .await
+        .unwrap_or_else(|e| panic!("{ddl} {literal}: {e}"));
+    assert_eq!(column.cells[1], None, "{ddl}: NULL stays blank");
+    column.cells[..1].to_vec()
+}
+
+#[tokio::test]
+#[ignore]
+async fn every_column_type_shows_its_value() {
+    let db = mysql().await;
+    #[rustfmt::skip]
+    let cases = [
+        // Shown before this change; the form must not move.
+        ("tinyint", "TINYINT", "-5", "-5.0"),
+        ("tinyint1", "TINYINT(1)", "1", "true"),
+        ("tinyint1_two", "TINYINT(1)", "2", "true"),
+        ("bool", "BOOLEAN", "0", "false"),
+        ("smallint", "SMALLINT UNSIGNED", "65535", "65535.0"),
+        ("int", "INT", "-2147483648", "-2147483648.0"),
+        ("bigint", "BIGINT UNSIGNED", "42", "42.0"),
+        ("float", "FLOAT", "1.5", "1.5"),
+        ("double", "DOUBLE", "-2.25", "-2.25"),
+        ("decimal", "DECIMAL(10,2)", "1234.50", "1234.5"),
+        ("year", "YEAR", "2026", "2026.0"),
+        ("date", "DATE", "'2026-01-02'", "2026-01-02"),
+        ("datetime", "DATETIME(6)", "'2026-01-02 03:04:05.5'", "2026-01-02T03:04:05.500"),
+        ("time", "TIME(6)", "'03:04:05.5'", "03:04:05.500000"),
+        ("char", "CHAR(4)", "'ab'", "ab"),
+        ("varchar", "VARCHAR(10)", "'héllo'", "héllo"),
+        ("text", "TEXT", "'some text'", "some text"),
+        ("enum", "ENUM('red','green')", "'green'", "green"),
+        ("set", "SET('a','b','c')", "'a,c'", "a,c"),
+        ("varbinary_text", "VARBINARY(10)", "'plain'", "plain"),
+        // Blank or wrong before this change.
+        ("json", "JSON", "'{\"a\": [1, 2]}'", "{\"a\": [1, 2]}"),
+        ("decimal65", "DECIMAL(65,30)", "'12345678901234567890123456789012.5'", "1.2345678901234567e31"),
+        ("time_long", "TIME", "'100:00:00'", "100:00:00.000000"),
+        ("time_negative", "TIME(6)", "'-01:02:03.25'", "-01:02:03.250000"),
+        ("bit8", "BIT(8)", "b'10100101'", "165.0"),
+        ("bit1", "BIT(1)", "b'1'", "true"),
+        ("binary", "VARBINARY(10)", "X'00FF10'", "0x00FF10"),
+        ("blob", "BLOB", "X'FFD8FFE0'", "0xFFD8FFE0"),
+        ("point", "POINT", "ST_GeomFromText('POINT(1 2)')", "0x000000000101000000000000000000F03F0000000000000040"),
+    ];
+    let mut wrong = Vec::new();
+    for (table, ddl, literal, expected) in cases {
+        let cells = shown(db.as_ref(), table, ddl, literal).await;
+        if cells[0].as_deref() != Some(expected) {
+            wrong.push(format!("{ddl} {literal}: {cells:?}, expected {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

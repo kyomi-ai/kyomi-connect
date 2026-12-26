@@ -43,6 +43,7 @@ russh = "0.66"
 # Type support
 rust_decimal = { version = "1", features = ["serde-with-str"] }
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # Hashing (AWS Signature V4 for Redshift IAM)

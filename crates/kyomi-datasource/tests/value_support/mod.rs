@@ -3,15 +3,15 @@
 //! They read every result twice, buffered and streamed, and require the two to
 //! agree, so each assertion covers both paths.
 
-use arrow::array::Array;
+use arrow::array::{Array, AsArray};
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, TimeUnit};
+use arrow::datatypes::{DataType, Time64MicrosecondType, TimeUnit};
 use arrow::ipc::reader::StreamReader;
 use arrow::record_batch::RecordBatch;
 use arrow::util::display::array_value_to_string;
 use futures_util::StreamExt;
 use kyomi_connect_protocol::ArrowStreamEvent;
-use kyomi_datasource::provider::{DatasourceProvider, QueryStatus};
+use kyomi_datasource::provider::DatasourceProvider;
 use serde_json::Value;
 
 /// One column of a result: its Arrow type and its cells, `None` for a null.
@@ -37,27 +37,28 @@ pub async fn provider(
         .unwrap_or_else(|e| panic!("Failed to create {db_type} provider: {e}"))
 }
 
-/// Run a statement that only has to succeed.
-pub async fn execute(provider: &dyn DatasourceProvider, sql: &str) {
-    let result = provider
-        .execute_query(sql, None, None, false, None)
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    assert_eq!(
-        result.status,
-        QueryStatus::Success,
-        "{sql}: {:?}",
-        result.error
-    );
-}
-
+/// A time is written here because MySQL's may be negative or over a day,
+/// which Arrow's own formatter refuses.
 fn cell(array: &dyn Array, row: usize) -> String {
     // Arrow's formatter knows offsets but not zone names.
     if matches!(array.data_type(), DataType::Timestamp(_, Some(zone)) if zone.as_ref() == "UTC") {
         let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()));
         return array_value_to_string(&cast(array, &utc).unwrap(), row).unwrap();
     }
-    array_value_to_string(array, row).unwrap()
+    if *array.data_type() != DataType::Time64(TimeUnit::Microsecond) {
+        return array_value_to_string(array, row).unwrap();
+    }
+    let micros = array.as_primitive::<Time64MicrosecondType>().value(row);
+    let sign = if micros < 0 { "-" } else { "" };
+    let (seconds, fraction) = (
+        micros.unsigned_abs() / 1_000_000,
+        micros.unsigned_abs() % 1_000_000,
+    );
+    let (hours, minutes) = (seconds / 3600, seconds / 60 % 60);
+    format!(
+        "{sign}{hours:02}:{minutes:02}:{:02}.{fraction:06}",
+        seconds % 60
+    )
 }
 
 fn column(batches: &[RecordBatch], index: usize) -> Column {

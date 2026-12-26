@@ -2863,6 +2863,7 @@ dependencies = [
  "async-trait",
  "base64",
  "chrono",
+ "chrono-tz",
  "clickhouse",
  "datafusion",
  "flate2",

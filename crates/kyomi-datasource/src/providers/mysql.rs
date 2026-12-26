@@ -30,8 +30,10 @@ use std::time::Instant;
 
 use regex::Regex;
 use serde_json::Value;
-use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
+use sqlx::mysql::types::{MySqlTime, MySqlTimeSign};
+use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode, MySqlTypeInfo};
 use sqlx::{Column, MySqlPool, Row, TypeInfo};
+use sqlx_core::value::ValueRef;
 
 use crate::provider::{
     ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus, SimpleType,
@@ -302,7 +304,7 @@ impl DatasourceProvider for MySqlProvider {
                 .iter()
                 .map(|col| ColumnInfo {
                     name: col.name().to_string(),
-                    col_type: map_mysql_type_name(col.type_info().name()),
+                    col_type: column_type(col.type_info()),
                 })
                 .collect::<Vec<_>>()
         } else {
@@ -413,7 +415,7 @@ impl DatasourceProvider for MySqlProvider {
                         .iter()
                         .map(|col| ColumnInfo {
                             name: col.name().to_string(),
-                            col_type: map_mysql_type_name(col.type_info().name()),
+                            col_type: column_type(col.type_info()),
                         })
                         .collect()
                 },
@@ -574,103 +576,144 @@ async fn get_total_count(pool: &MySqlPool, sql: &str) -> Option<i64> {
     }
 }
 
-/// Try to read a MySQL column value as raw bytes and interpret as a UTF-8 string.
+/// The column type of a MySQL column.
 ///
-/// MySQL 8.0's `information_schema` reports many VARCHAR columns as `VARBINARY`,
-/// which sqlx cannot decode as `String` directly. The wire bytes are valid UTF-8
-/// though, so this provides a reliable fallback.
-fn mysql_try_get_bytes_as_string(row: &sqlx::mysql::MySqlRow, idx: usize) -> Option<String> {
-    row.try_get::<Option<Vec<u8>>, _>(idx)
-        .ok()
-        .flatten()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+/// `BIT(1)` is a boolean; a wider `BIT` is the number its bits make.
+fn column_type(info: &MySqlTypeInfo) -> SimpleType {
+    if info.name() == "BIT" && bit_width(info) != Some(1) {
+        SimpleType::Number
+    } else {
+        map_mysql_type_name(info.name())
+    }
+}
+
+/// The `M` of `BIT(M)`.
+///
+/// sqlx has no accessor for it: it is read from the type's `Debug` form, which
+/// the pinned sqlx version fixes and the `BIT` tests check.
+fn bit_width(info: &MySqlTypeInfo) -> Option<u32> {
+    let debug = format!("{info:?}");
+    let (_, width) = debug.split_once("max_size: Some(")?;
+    width.split_once(')')?.0.parse().ok()
+}
+
+/// Binary data that is text (as `information_schema` sends names) is shown as
+/// that text, anything else as `0x` hex.
+fn binary_text(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text)
+            if !text.contains(|c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) =>
+        {
+            text
+        }
+        Ok(text) => hex_text(text.as_bytes()),
+        Err(e) => hex_text(e.as_bytes()),
+    }
+}
+
+fn hex_text(bytes: &[u8]) -> String {
+    format!("0x{}", hex::encode_upper(bytes))
 }
 
 /// Convert a MySQL row directly to Arrow column builders.
 ///
-/// Native Rust types go directly into Arrow column builders, preserving
-/// date/time/timestamp precision.
+/// A value that cannot be read is refused, never written as a null.
 pub(crate) fn mysql_row_to_arrow(
     row: &sqlx::mysql::MySqlRow,
     columns: &[ColumnInfo],
     builder: &mut crate::arrow_builder::ArrowResultBuilder,
 ) {
     for (idx, col) in columns.iter().enumerate() {
-        match col.col_type {
-            SimpleType::Boolean => match row.try_get::<Option<bool>, _>(idx) {
-                Ok(Some(v)) => builder.append_bool(idx, v),
-                _ => builder.append_null(idx),
-            },
-            SimpleType::Number => {
-                // Try i64 → u64 (unsigned) → f64 → Decimal
-                if let Ok(Some(v)) = row.try_get::<Option<i64>, _>(idx) {
-                    builder.append_i64(idx, v);
-                } else if let Ok(Some(v)) = row.try_get::<Option<u64>, _>(idx) {
-                    // MySQL UNSIGNED integer types (BIGINT UNSIGNED, etc.)
-                    builder.append_f64(idx, v as f64);
-                } else if let Ok(Some(v)) = row.try_get::<Option<f64>, _>(idx) {
-                    builder.append_f64(idx, v);
-                } else if let Ok(Some(v)) = row.try_get::<Option<rust_decimal::Decimal>, _>(idx) {
-                    if let Ok(f) = v.to_string().parse::<f64>() {
-                        builder.append_f64(idx, f);
-                    } else {
-                        builder.append_null(idx);
-                    }
-                } else {
-                    builder.append_null(idx);
+        let type_name = row.columns()[idx].type_info().name();
+        match row.try_get_raw(idx) {
+            Ok(value) if value.is_null() => builder.append_null(idx),
+            Ok(_) => {
+                if append_value(row, idx, col.col_type, type_name, builder).is_none() {
+                    builder.reject(idx, type_name);
                 }
             }
-            SimpleType::String => {
-                if let Ok(Some(v)) = row.try_get::<Option<String>, _>(idx) {
-                    builder.append_string(idx, &v);
-                } else if let Some(s) = mysql_try_get_bytes_as_string(row, idx) {
-                    builder.append_string(idx, &s);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
-            SimpleType::Date => {
-                if let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveDate>, _>(idx) {
-                    builder.append_naive_date(idx, v);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
-            SimpleType::Time => {
-                if let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveTime>, _>(idx) {
-                    builder.append_naive_time(idx, v);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
-            SimpleType::Timestamp => {
-                if let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveDateTime>, _>(idx) {
-                    builder.append_naive_datetime(idx, v);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
-            SimpleType::TimestampTz => {
-                // MySQL sends TIMESTAMP in the session time zone, which sqlx sets
-                // to UTC, and sqlx reads that column type only as `DateTime<Utc>`.
-                if let Ok(Some(v)) = row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(idx) {
-                    builder.append_datetime_utc(idx, v);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
-            SimpleType::Unknown => {
-                if let Ok(Some(v)) = row.try_get::<Option<String>, _>(idx) {
-                    builder.append_string(idx, &v);
-                } else if let Some(s) = mysql_try_get_bytes_as_string(row, idx) {
-                    builder.append_string(idx, &s);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
+            Err(_) => builder.reject(idx, type_name),
         }
     }
     builder.finish_row();
+}
+
+/// `None` when a value that is not null cannot be read.
+fn append_value(
+    row: &sqlx::mysql::MySqlRow,
+    idx: usize,
+    col_type: SimpleType,
+    type_name: &str,
+    builder: &mut crate::arrow_builder::ArrowResultBuilder,
+) -> Option<()> {
+    match col_type {
+        SimpleType::Boolean => builder.append_bool(idx, row.try_get::<bool, _>(idx).ok()?),
+        SimpleType::Number => match type_name {
+            // Sent as its decimal digits, which may exceed any Rust decimal.
+            "DECIMAL" => {
+                let digits = row.try_get_unchecked::<String, _>(idx).ok()?;
+                builder.append_f64(idx, digits.parse().ok()?);
+            }
+            _ => {
+                if let Ok(v) = row.try_get::<i64, _>(idx) {
+                    builder.append_i64(idx, v);
+                } else if let Ok(v) = row.try_get::<u64, _>(idx) {
+                    // MySQL UNSIGNED integer types and BIT.
+                    builder.append_f64(idx, v as f64);
+                } else {
+                    builder.append_f64(idx, row.try_get::<f64, _>(idx).ok()?);
+                }
+            }
+        },
+        SimpleType::Date => match row.try_get::<chrono::NaiveDate, _>(idx) {
+            Ok(v) => builder.append_naive_date(idx, v),
+            // Only a date with a zero part cannot be read.
+            Err(_) => builder.append_unrepresentable_time(idx),
+        },
+        SimpleType::Time => {
+            let time = row.try_get::<MySqlTime, _>(idx).ok()?;
+            let seconds = i64::from(time.hours()) * 3600
+                + i64::from(time.minutes()) * 60
+                + i64::from(time.seconds());
+            let micros = seconds * 1_000_000 + i64::from(time.microseconds());
+            builder.append_time_micros(
+                idx,
+                if time.sign() == MySqlTimeSign::Negative {
+                    -micros
+                } else {
+                    micros
+                },
+            );
+        }
+        SimpleType::Timestamp => match row.try_get::<chrono::NaiveDateTime, _>(idx) {
+            Ok(v) => builder.append_naive_datetime(idx, v),
+            Err(_) => builder.append_unrepresentable_time(idx),
+        },
+        // MySQL sends TIMESTAMP in the session time zone, which sqlx sets to
+        // UTC, and sqlx reads that column type only as `DateTime<Utc>`.
+        SimpleType::TimestampTz => match row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx) {
+            Ok(v) => builder.append_datetime_utc(idx, v),
+            Err(_) => builder.append_unrepresentable_time(idx),
+        },
+        SimpleType::String | SimpleType::Unknown => {
+            let text = match type_name {
+                // As SQL Server shows its spatial types.
+                "GEOMETRY" => hex_text(&row.try_get_unchecked::<Vec<u8>, _>(idx).ok()?),
+                "JSON" => row.try_get_unchecked::<String, _>(idx).ok()?,
+                "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" => {
+                    binary_text(row.try_get_unchecked::<Vec<u8>, _>(idx).ok()?)
+                }
+                "CHAR" | "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM"
+                | "SET" => row
+                    .try_get::<String, _>(idx)
+                    .ok()
+                    .or_else(|| row.try_get_unchecked(idx).ok().map(binary_text))?,
+                _ => return None,
+            };
+            builder.append_string(idx, &text);
+        }
+    }
+    Some(())
 }
 
 /// Regex for MySQL "at line N" error pattern, compiled once.

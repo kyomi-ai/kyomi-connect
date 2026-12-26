@@ -1,10 +1,8 @@
 //! Redshift datasource provider using `sqlx` (PostgreSQL wire protocol).
 //!
 //! Amazon Redshift is wire-compatible with PostgreSQL, so we use `sqlx::PgPool`
-//! for connections. The main difference is in type mapping: Redshift uses
-//! [`crate::type_mapping::map_redshift_type_code`] which delegates to the
-//! PostgreSQL OID mapper, plus Redshift-specific error parsing for `LINE N:`
-//! and `Position: N` patterns.
+//! for connections and the PostgreSQL value reader for results, plus
+//! Redshift-specific error parsing for `LINE N:` and `Position: N` patterns.
 //!
 //! ## Connection Config
 //!
@@ -45,16 +43,15 @@ use std::time::Instant;
 
 use regex::Regex;
 use serde_json::Value;
+use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqlx::{Column, PgPool, Row, TypeInfo};
 
 use crate::provider::{ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus};
 use crate::providers::aws_sigv4::{self, AwsCredentials};
-use crate::providers::postgres::{char_position_to_line_col, pg_row_to_arrow, pg_type_name_to_oid};
+use crate::providers::postgres::{char_position_to_line_col, pg_columns, pg_row_to_arrow};
 use crate::providers::sqlx_common;
 #[cfg(feature = "ssh")]
 use crate::ssh_tunnel::{SshTunnel, SshTunnelConfig};
-use crate::type_mapping::map_redshift_type_code;
 
 use crate::net_policy::NetworkPolicy;
 use crate::policy_relay::{PolicyRelay, bind_policy_relay};
@@ -70,9 +67,6 @@ const REDSHIFT_API_VERSION: &str = "2012-12-01";
 /// Redshift datasource provider.
 ///
 /// Uses `sqlx::PgPool` since Redshift speaks the PostgreSQL wire protocol.
-/// Type mapping uses [`map_redshift_type_code`] which delegates to the
-/// PostgreSQL OID mapper.
-///
 /// Supports both standard username/password authentication and IAM
 /// authentication via the AWS `GetClusterCredentials` API.
 pub struct RedshiftProvider {
@@ -302,7 +296,7 @@ impl DatasourceProvider for RedshiftProvider {
                     has_more: false,
                     bytes_processed: None,
                     execution_time_ms: Some(start.elapsed().as_millis() as i64),
-                    error: Some(e.to_string()),
+                    error: Some(sqlx_common::query_error_message(&e)),
                     record_batch: None,
                     job_id: None,
                 });
@@ -325,22 +319,7 @@ impl DatasourceProvider for RedshiftProvider {
             }
         };
 
-        // Extract column info using Redshift type mapping
-        let columns = if let Some(first_row) = rows_result.first() {
-            first_row
-                .columns()
-                .iter()
-                .map(|col| {
-                    let oid = pg_type_name_to_oid(col.type_info().name());
-                    ColumnInfo {
-                        name: col.name().to_string(),
-                        col_type: map_redshift_type_code(oid),
-                    }
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+        let columns = rows_result.first().map(pg_columns).unwrap_or_default();
 
         // Build Arrow RecordBatch (the sole data path — JSON rows are not populated).
         let mut arrow_builder = if !columns.is_empty() {
@@ -416,19 +395,7 @@ impl DatasourceProvider for RedshiftProvider {
                 total_rows,
                 chunk_size,
                 start,
-                |row: &sqlx::postgres::PgRow| {
-                    use sqlx::{Column, TypeInfo};
-                    row.columns()
-                        .iter()
-                        .map(|col| {
-                            let oid = pg_type_name_to_oid(col.type_info().name());
-                            ColumnInfo {
-                                name: col.name().to_string(),
-                                col_type: map_redshift_type_code(oid),
-                            }
-                        })
-                        .collect()
-                },
+                pg_columns,
                 |row: &sqlx::postgres::PgRow,
                  columns: &[ColumnInfo],
                  builder: &mut crate::arrow_builder::ArrowResultBuilder| {

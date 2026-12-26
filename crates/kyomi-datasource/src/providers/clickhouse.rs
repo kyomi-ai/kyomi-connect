@@ -30,12 +30,15 @@
 //! | `username` | string | `"default"` | ClickHouse username |
 //! | `password` | string | `""` | ClickHouse password |
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
+
+use chrono::NaiveDateTime;
 
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
 use serde_json::Value;
+use tokio::sync::OnceCell;
 
 use crate::provider::{
     ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus, SimpleType,
@@ -69,6 +72,9 @@ pub struct ClickHouseProvider {
     /// Whether the server timezone is UTC. Used to annotate DateTime strings
     /// with "Z" so JavaScript correctly interprets them as UTC.
     server_tz_is_utc: bool,
+    /// Whether this user may set `output_format_json_quote_denormals`, asked
+    /// once, at the first query.
+    may_quote_denormals: Arc<OnceCell<bool>>,
     /// SSH tunnel, if configured. Held to keep the tunnel alive.
     #[cfg(feature = "ssh")]
     _ssh_tunnel: Option<SshTunnel>,
@@ -227,8 +233,43 @@ impl ClickHouseProvider {
             base_url,
             database,
             server_tz_is_utc,
+            may_quote_denormals: Arc::new(OnceCell::new()),
             #[cfg(feature = "ssh")]
             _ssh_tunnel: ssh_tunnel,
+        })
+    }
+
+    /// The result format to ask for, as URL parameters.
+    ///
+    /// ClickHouse's JSON writes `NaN` and `Infinity` as `null` unless a setting
+    /// says to quote them. A user in read-only mode may not change settings, so
+    /// such a user gets the format that writes every value as a string.
+    async fn result_format(&self) -> Result<ResultFormat, Error> {
+        let may_quote = self
+            .may_quote_denormals
+            .get_or_try_init(|| async {
+                let response = self
+                    .execute_http(
+                        "SELECT readonly FROM system.settings \
+                         WHERE name = 'output_format_json_quote_denormals'",
+                        None,
+                    )
+                    .await?;
+                let success = response.status().is_success();
+                let body = response.text().await.unwrap_or_default();
+                match body.trim() {
+                    "0" if success => Ok(true),
+                    "1" if success => Ok(false),
+                    other => Err(Error::Internal(format!(
+                        "Could not read whether ClickHouse lets this user change settings: {other}"
+                    ))),
+                }
+            })
+            .await?;
+        Ok(if *may_quote {
+            ResultFormat::Json
+        } else {
+            ResultFormat::Strings
         })
     }
 
@@ -330,8 +371,14 @@ impl DatasourceProvider for ClickHouseProvider {
             "Executing ClickHouse query"
         );
 
-        // Execute the query with JSONCompact format
-        let response = match self.execute_http(paginated_sql, Some("JSONCompact")).await {
+        let format = match self.result_format().await {
+            Ok(format) => format,
+            Err(e) => return Ok(QueryResult::error(e.to_string())),
+        };
+        let response = match self
+            .execute_http(paginated_sql, Some(format.url_parameters()))
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 return Ok(QueryResult {
@@ -403,60 +450,24 @@ impl DatasourceProvider for ClickHouseProvider {
             )));
         }
 
-        // Extract column metadata from "meta" array
-        let columns: Vec<ColumnInfo> = parsed
-            .get("meta")
-            .and_then(|m| m.as_array())
-            .map(|meta| {
-                meta.iter()
-                    .map(|col| {
-                        let name = col
-                            .get("name")
-                            .and_then(|n| n.as_str())
-                            .unwrap_or("?")
-                            .to_string();
-                        let type_str = col.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                        ColumnInfo {
-                            name,
-                            col_type: map_clickhouse_type(type_str),
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (columns, types) = parse_meta(&parsed);
 
-        // Extract row data from "data" array, sanitize null bytes, and coerce
-        // string-encoded numerics to proper JSON types.
+        // Extract row data from "data" array and coerce string-encoded
+        // numerics to proper JSON types.
         //
         // ClickHouse JSONCompact serializes UInt64/Int64 values as JSON strings
         // (to avoid JavaScript precision loss for large integers). We use the
         // column type metadata to convert them back to JSON numbers so that
         // downstream consumers (D3 charts, etc.) get proper numeric values.
-        let rows: Vec<Vec<Value>> = parsed
-            .get("data")
-            .and_then(|d| d.as_array())
-            .map(|data| {
-                data.iter()
-                    .map(|row| {
-                        row.as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .enumerate()
-                                    .map(|(i, v)| {
-                                        let sanitized = sanitize_null_bytes(v.clone());
-                                        coerce_value_type(
-                                            &sanitized,
-                                            columns.get(i),
-                                            self.server_tz_is_utc,
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    })
+        let rows: Vec<Vec<Value>> = parse_rows(&parsed, &types, format)
+            .into_iter()
+            .map(|row| {
+                row.iter()
+                    .enumerate()
+                    .map(|(i, v)| coerce_value_type(v, columns.get(i), self.server_tz_is_utc))
                     .collect()
             })
-            .unwrap_or_default();
+            .collect();
 
         // Build Arrow RecordBatch from the coerced JSON rows (sole data path).
         let mut arrow_builder = if !columns.is_empty() {
@@ -467,7 +478,7 @@ impl DatasourceProvider for ClickHouseProvider {
 
         if let Some(ref mut builder) = arrow_builder {
             for row in &rows {
-                clickhouse_row_to_arrow(row, &columns, builder, self.server_tz_is_utc);
+                clickhouse_row_to_arrow(row, &columns, &types, builder, self.server_tz_is_utc);
             }
         }
 
@@ -537,10 +548,18 @@ impl DatasourceProvider for ClickHouseProvider {
         let base_url = self.base_url.clone();
         let database = self.database.clone();
         let server_tz_is_utc = self.server_tz_is_utc;
+        let format = self.result_format().await;
 
         let (tx, stream) = super::sqlx_common::make_arrow_stream_channel();
 
         tokio::spawn(async move {
+            let format = match format {
+                Ok(format) => format,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            };
             let mut offset: u64 = 0;
             let mut columns: Vec<crate::provider::ColumnInfo> = Vec::new();
             let mut schema_sent = false;
@@ -557,9 +576,10 @@ impl DatasourceProvider for ClickHouseProvider {
                 };
 
                 let url = format!(
-                    "{}/?database={}&default_format=JSONCompact",
+                    "{}/?database={}&default_format={}",
                     base_url,
                     urlencoded(&database),
+                    format.url_parameters(),
                 );
 
                 let resp = match tokio::time::timeout(
@@ -622,45 +642,8 @@ impl DatasourceProvider for ClickHouseProvider {
                     return;
                 }
 
-                // Extract column metadata from "meta" array.
-                let page_columns: Vec<crate::provider::ColumnInfo> = parsed
-                    .get("meta")
-                    .and_then(|m| m.as_array())
-                    .map(|meta| {
-                        meta.iter()
-                            .map(|col| {
-                                let name = col
-                                    .get("name")
-                                    .and_then(|n| n.as_str())
-                                    .unwrap_or("?")
-                                    .to_string();
-                                let type_str =
-                                    col.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                                crate::provider::ColumnInfo {
-                                    name,
-                                    col_type: crate::type_mapping::map_clickhouse_type(type_str),
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                // Extract rows from "data" array.
-                let raw_rows: Vec<Vec<serde_json::Value>> = parsed
-                    .get("data")
-                    .and_then(|d| d.as_array())
-                    .map(|data| {
-                        data.iter()
-                            .map(|row| {
-                                row.as_array()
-                                    .map(|arr| {
-                                        arr.iter().map(|v| sanitize_null_bytes(v.clone())).collect()
-                                    })
-                                    .unwrap_or_default()
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let (page_columns, types) = parse_meta(&parsed);
+                let raw_rows = parse_rows(&parsed, &types, format);
 
                 if !schema_sent {
                     columns = page_columns;
@@ -704,7 +687,13 @@ impl DatasourceProvider for ClickHouseProvider {
                 if rows_in_page > 0 {
                     let mut builder = ArrowResultBuilder::new(&columns);
                     for row in &raw_rows {
-                        clickhouse_row_to_arrow(row, &columns, &mut builder, server_tz_is_utc);
+                        clickhouse_row_to_arrow(
+                            row,
+                            &columns,
+                            &types,
+                            &mut builder,
+                            server_tz_is_utc,
+                        );
                     }
                     match builder.finish_to_ipc() {
                         Ok(ipc_bytes) => {
@@ -844,6 +833,112 @@ fn urlencoded(s: &str) -> String {
 
 /// Coerce a JSON value to the correct type based on column metadata.
 ///
+/// The response format asked of ClickHouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultFormat {
+    /// `JSONCompact`, with `NaN` and `Infinity` quoted.
+    Json,
+    /// `JSONCompactStrings`, which needs no setting: every value is a string,
+    /// and lists, maps and tuples are written as ClickHouse literals.
+    Strings,
+}
+
+impl ResultFormat {
+    fn url_parameters(self) -> &'static str {
+        match self {
+            Self::Json => "JSONCompact&output_format_json_quote_denormals=1",
+            Self::Strings => "JSONCompactStrings",
+        }
+    }
+}
+
+/// What `JSONCompactStrings` writes for SQL `NULL`.
+const STRINGS_FORMAT_NULL: &str = "\u{1d3a}\u{1d41}\u{1d38}\u{1d38}";
+
+/// Columns of a response's `"meta"` array, and their ClickHouse type names.
+fn parse_meta(parsed: &Value) -> (Vec<ColumnInfo>, Vec<String>) {
+    parsed
+        .get("meta")
+        .and_then(|m| m.as_array())
+        .map(|meta| {
+            meta.iter()
+                .map(|col| {
+                    let name = col.get("name").and_then(|n| n.as_str()).unwrap_or("?");
+                    let type_name = col.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    let column = ColumnInfo {
+                        name: name.to_string(),
+                        col_type: map_clickhouse_type(type_name),
+                    };
+                    (column, type_name.to_string())
+                })
+                .unzip()
+        })
+        .unwrap_or_default()
+}
+
+/// Rows of a response's `"data"` array, with `NULL` as JSON null, null bytes
+/// removed and zoned `DateTime64` values moved to UTC.
+fn parse_rows(parsed: &Value, types: &[String], format: ResultFormat) -> Vec<Vec<Value>> {
+    let zones: Vec<Option<chrono_tz::Tz>> = types.iter().map(|t| datetime64_zone(t)).collect();
+    let nullable: Vec<bool> = types
+        .iter()
+        .map(|t| t.starts_with("Nullable(") || t.starts_with("LowCardinality(Nullable("))
+        .collect();
+    parsed
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|data| {
+            data.iter()
+                .map(|row| {
+                    let cells = row.as_array().map(Vec::as_slice).unwrap_or_default();
+                    cells
+                        .iter()
+                        .enumerate()
+                        .map(|(i, cell)| {
+                            // Only a Nullable column can hold NULL, so anywhere
+                            // else that text is the value itself.
+                            if format == ResultFormat::Strings
+                                && nullable.get(i) == Some(&true)
+                                && cell.as_str() == Some(STRINGS_FORMAT_NULL)
+                            {
+                                return Value::Null;
+                            }
+                            let cell = sanitize_null_bytes(cell.clone());
+                            match zones.get(i).copied().flatten() {
+                                Some(zone) => zoned_to_utc(cell, zone),
+                                None => cell,
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The time zone a `DateTime64` column type names, e.g.
+/// `DateTime64(3, 'Europe/Paris')`.
+fn datetime64_zone(type_name: &str) -> Option<chrono_tz::Tz> {
+    let inner = type_name.strip_prefix("Nullable(").unwrap_or(type_name);
+    let arguments = inner.strip_prefix("DateTime64(")?;
+    let (_, quoted) = arguments.split_once('\'')?;
+    quoted.split_once('\'')?.0.parse().ok()
+}
+
+/// Rewrite a wall-clock time in `zone` as the same instant's UTC wall clock.
+/// Anything that is not such a time is returned unchanged.
+fn zoned_to_utc(value: Value, zone: chrono_tz::Tz) -> Value {
+    let utc = value.as_str().and_then(|s| {
+        let local = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").ok()?;
+        // A wall-clock time the zone repeats is read as its first occurrence.
+        local.and_local_timezone(zone).earliest()
+    });
+    match utc {
+        Some(time) => Value::String(time.naive_utc().format("%Y-%m-%d %H:%M:%S%.f").to_string()),
+        None => value,
+    }
+}
+
 /// ClickHouse JSONCompact returns UInt64/Int64 as JSON strings to avoid
 /// precision loss. This function converts string-encoded numbers and booleans
 /// back to their proper JSON types using the column type information.
@@ -910,11 +1005,24 @@ fn coerce_value_type(value: &Value, col: Option<&ColumnInfo>, server_tz_is_utc: 
 pub(crate) fn clickhouse_row_to_arrow(
     row: &[Value],
     columns: &[ColumnInfo],
+    types: &[String],
     builder: &mut crate::arrow_builder::ArrowResultBuilder,
     server_tz_is_utc: bool,
 ) {
     for (idx, col) in columns.iter().enumerate() {
         let value = row.get(idx).unwrap_or(&Value::Null);
+
+        // An aggregation state is opaque bytes, not a value. (A
+        // `SimpleAggregateFunction` column holds an ordinary value.)
+        if !value.is_null()
+            && types.get(idx).is_some_and(|t| {
+                t.replace("SimpleAggregateFunction(", "")
+                    .contains("AggregateFunction(")
+            })
+        {
+            builder.reject(idx, "AggregateFunction");
+            continue;
+        }
 
         // ClickHouse-specific: for Timestamp columns, if the server timezone
         // is UTC, treat bare datetime strings as TimestampTz (append Z).
@@ -1020,6 +1128,77 @@ mod partial_results_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read-only user's response, as ClickHouse 26.12 wrote it.
+    #[test]
+    fn strings_format_null_is_told_apart_by_the_column_type() {
+        let parsed = serde_json::json!({
+            "meta": [
+                {"name": "a", "type": "Nullable(String)"},
+                {"name": "b", "type": "String"},
+                {"name": "c", "type": "LowCardinality(Nullable(String))"},
+                {"name": "d", "type": "Nullable(Float64)"},
+            ],
+            "data": [["\u{1d3a}\u{1d41}\u{1d38}\u{1d38}", "\u{1d3a}\u{1d41}\u{1d38}\u{1d38}", "\u{1d3a}\u{1d41}\u{1d38}\u{1d38}", "nan"]],
+        });
+        let (_, types) = parse_meta(&parsed);
+
+        let rows = parse_rows(&parsed, &types, ResultFormat::Strings);
+        assert_eq!(
+            rows[0],
+            [
+                Value::Null,
+                Value::String(STRINGS_FORMAT_NULL.into()),
+                Value::Null,
+                Value::String("nan".into())
+            ]
+        );
+        // The quoted-number format writes null as JSON null, so the text is
+        // only ever itself.
+        let rows = parse_rows(&parsed, &types, ResultFormat::Json);
+        assert_eq!(rows[0][0], Value::String(STRINGS_FORMAT_NULL.into()));
+    }
+
+    #[test]
+    fn zoned_datetime64_is_moved_to_utc() {
+        let parsed = serde_json::json!({
+            "meta": [
+                {"name": "a", "type": "DateTime64(3, 'Europe/Paris')"},
+                {"name": "b", "type": "Nullable(DateTime64(6, 'Asia/Kolkata'))"},
+                {"name": "c", "type": "DateTime64(3)"},
+            ],
+            "data": [["2026-01-02 03:04:05.500", "2026-07-02 03:04:05.000001", "2026-01-02 03:04:05.500"]],
+        });
+        let (_, types) = parse_meta(&parsed);
+
+        let rows = parse_rows(&parsed, &types, ResultFormat::Json);
+
+        assert_eq!(
+            rows[0],
+            [
+                Value::String("2026-01-02 02:04:05.500".into()),
+                Value::String("2026-07-01 21:34:05.000001".into()),
+                Value::String("2026-01-02 03:04:05.500".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn an_aggregation_state_fails_but_a_simple_aggregate_is_shown() {
+        let columns = vec![make_col("s", SimpleType::Unknown)];
+        let value = [Value::String("\u{1}\u{2}".into())];
+        let finish = |type_name: &str| {
+            let mut builder = ArrowResultBuilder::new(&columns);
+            clickhouse_row_to_arrow(&value, &columns, &[type_name.into()], &mut builder, true);
+            builder.finish()
+        };
+
+        let error = finish("AggregateFunction(uniq, UInt64)")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("column \"s\""), "{error}");
+        assert!(finish("SimpleAggregateFunction(any, String)").is_ok());
+    }
 
     // --- Null byte sanitization ---
 
@@ -1290,7 +1469,7 @@ mod tests {
     ) -> arrow::record_batch::RecordBatch {
         let columns = vec![make_col("col", col_type)];
         let mut builder = ArrowResultBuilder::new(&columns);
-        clickhouse_row_to_arrow(&[value], &columns, &mut builder, server_tz_is_utc);
+        clickhouse_row_to_arrow(&[value], &columns, &[], &mut builder, server_tz_is_utc);
         builder.finish().unwrap()
     }
 

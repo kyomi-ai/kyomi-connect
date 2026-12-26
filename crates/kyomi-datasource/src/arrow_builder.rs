@@ -110,6 +110,8 @@ pub struct ArrowResultBuilder {
     schema: Arc<Schema>,
     builders: Vec<TypedColumnBuilder>,
     row_count: usize,
+    /// Why the first value that could not be shown was refused.
+    rejected: Option<String>,
 }
 
 impl ArrowResultBuilder {
@@ -128,6 +130,7 @@ impl ArrowResultBuilder {
             schema,
             builders,
             row_count: 0,
+            rejected: None,
         }
     }
 
@@ -136,32 +139,46 @@ impl ArrowResultBuilder {
         self.builders[col_idx].append_null();
     }
 
-    /// Append an `f64` value (for Number columns).
+    /// Refuse a value that is not null and cannot be shown, so that
+    /// [`finish`](Self::finish) fails instead of leaving a blank. `type_name`
+    /// is the database's name for the column's type.
     ///
-    /// If the column is not a Float64 builder, the value is converted to a
-    /// string representation as a best-effort fallback.
+    /// A null is appended to keep the columns the same length; no batch with it
+    /// is ever returned.
+    pub fn reject(&mut self, col_idx: usize, type_name: &str) {
+        let column = self.schema.field(col_idx).name();
+        self.rejected.get_or_insert_with(|| {
+            format!(
+                "column \"{column}\" has a {type_name} value that Kyomi cannot show; \
+                 cast the column to text or leave it out of the query"
+            )
+        });
+        self.builders[col_idx].append_null();
+    }
+
+    /// A date or time the database holds that no Arrow date or time can, such
+    /// as PostgreSQL's `infinity` or MySQL's `0000-00-00`. It is shown blank.
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    pub(crate) fn append_unrepresentable_time(&mut self, col_idx: usize) {
+        self.append_null(col_idx);
+    }
+
+    /// Append an `f64` value to a Number or String column.
     pub fn append_f64(&mut self, col_idx: usize, value: f64) {
         match &mut self.builders[col_idx] {
             TypedColumnBuilder::Float64(b) => b.append_value(value),
             TypedColumnBuilder::Utf8(b) => b.append_value(value.to_string()),
-            other => {
-                // Type mismatch -- store null rather than panic.
-                other.append_null();
-            }
+            _ => self.reject(col_idx, "number"),
         }
     }
 
-    /// Append an `i64` value (for Number columns, stored as f64).
-    ///
-    /// If the column is not a Float64 builder, the value is converted to a
-    /// string representation as a best-effort fallback.
+    /// Append an `i64` value to a Number column (stored as `f64`) or a String
+    /// column.
     pub fn append_i64(&mut self, col_idx: usize, value: i64) {
         match &mut self.builders[col_idx] {
             TypedColumnBuilder::Float64(b) => b.append_value(value as f64),
             TypedColumnBuilder::Utf8(b) => b.append_value(value.to_string()),
-            other => {
-                other.append_null();
-            }
+            _ => self.reject(col_idx, "number"),
         }
     }
 
@@ -170,33 +187,28 @@ impl ArrowResultBuilder {
         match &mut self.builders[col_idx] {
             TypedColumnBuilder::Boolean(b) => b.append_value(value),
             TypedColumnBuilder::Utf8(b) => b.append_value(value.to_string()),
-            other => {
-                other.append_null();
-            }
+            _ => self.reject(col_idx, "boolean"),
         }
     }
 
-    /// Append a string value.
+    /// Append a string value. A number or boolean column reads it; text that
+    /// is neither is refused.
     pub fn append_string(&mut self, col_idx: usize, value: &str) {
         match &mut self.builders[col_idx] {
-            TypedColumnBuilder::Utf8(b) => b.append_value(value),
-            // Best-effort: try to parse into the target type from string.
+            TypedColumnBuilder::Utf8(b) => return b.append_value(value),
             TypedColumnBuilder::Float64(b) => {
                 if let Ok(v) = value.parse::<f64>() {
-                    b.append_value(v);
-                } else {
-                    b.append_null();
+                    return b.append_value(v);
                 }
             }
             TypedColumnBuilder::Boolean(b) => match value {
-                "true" | "1" | "t" | "yes" => b.append_value(true),
-                "false" | "0" | "f" | "no" => b.append_value(false),
-                _ => b.append_null(),
+                "true" | "1" | "t" | "yes" => return b.append_value(true),
+                "false" | "0" | "f" | "no" => return b.append_value(false),
+                _ => {}
             },
-            other => {
-                other.append_null();
-            }
+            _ => {}
         }
+        self.reject(col_idx, "text");
     }
 
     /// Append a date as days since Unix epoch (for Date columns).
@@ -205,13 +217,12 @@ impl ArrowResultBuilder {
             TypedColumnBuilder::Date32(b) => b.append_value(days),
             TypedColumnBuilder::Utf8(b) => {
                 // Convert days-since-epoch back to a date string.
-                if let Some(date) = NaiveDate::from_num_days_from_ce_opt(days + 719_163) {
-                    b.append_value(date.to_string());
-                } else {
-                    b.append_null();
+                match NaiveDate::from_num_days_from_ce_opt(days + 719_163) {
+                    Some(date) => b.append_value(date.to_string()),
+                    None => self.reject(col_idx, "date"),
                 }
             }
-            other => other.append_null(),
+            _ => self.reject(col_idx, "date"),
         }
     }
 
@@ -222,7 +233,7 @@ impl ArrowResultBuilder {
         match &mut self.builders[col_idx] {
             TypedColumnBuilder::Date32(b) => b.append_value(days),
             TypedColumnBuilder::Utf8(b) => b.append_value(date.to_string()),
-            other => other.append_null(),
+            _ => self.reject(col_idx, "date"),
         }
     }
 
@@ -233,7 +244,16 @@ impl ArrowResultBuilder {
         match &mut self.builders[col_idx] {
             TypedColumnBuilder::Time64Micro(b) => b.append_value(micros),
             TypedColumnBuilder::Utf8(b) => b.append_value(time.to_string()),
-            other => other.append_null(),
+            _ => self.reject(col_idx, "time"),
+        }
+    }
+
+    /// Append a time of day as microseconds since midnight. MySQL's `TIME` may
+    /// be negative or more than a day.
+    pub fn append_time_micros(&mut self, col_idx: usize, micros: i64) {
+        match &mut self.builders[col_idx] {
+            TypedColumnBuilder::Time64Micro(b) => b.append_value(micros),
+            _ => self.reject(col_idx, "time"),
         }
     }
 
@@ -244,7 +264,7 @@ impl ArrowResultBuilder {
             TypedColumnBuilder::TimestampMicro(b) => b.append_value(micros),
             TypedColumnBuilder::TimestampMicroTz(b) => b.append_value(micros),
             TypedColumnBuilder::Utf8(b) => b.append_value(dt.to_string()),
-            other => other.append_null(),
+            _ => self.reject(col_idx, "timestamp"),
         }
     }
 
@@ -255,7 +275,7 @@ impl ArrowResultBuilder {
             TypedColumnBuilder::TimestampMicroTz(b) => b.append_value(micros),
             TypedColumnBuilder::TimestampMicro(b) => b.append_value(micros),
             TypedColumnBuilder::Utf8(b) => b.append_value(dt.to_rfc3339()),
-            other => other.append_null(),
+            _ => self.reject(col_idx, "timestamp"),
         }
     }
 
@@ -266,7 +286,7 @@ impl ArrowResultBuilder {
             TypedColumnBuilder::TimestampMicroTz(b) => b.append_value(micros),
             TypedColumnBuilder::Float64(b) => b.append_value(micros as f64),
             TypedColumnBuilder::Utf8(b) => b.append_value(micros.to_string()),
-            other => other.append_null(),
+            _ => self.reject(col_idx, "timestamp"),
         }
     }
 
@@ -289,6 +309,9 @@ impl ArrowResultBuilder {
     ///
     /// Consumes the builder.
     pub fn finish(self) -> Result<RecordBatch, arrow::error::ArrowError> {
+        if let Some(reason) = self.rejected {
+            return Err(arrow::error::ArrowError::InvalidArgumentError(reason));
+        }
         let arrays: Vec<ArrayRef> = self.builders.into_iter().map(|b| b.finish()).collect();
         RecordBatch::try_new(self.schema, arrays)
     }
@@ -397,116 +420,114 @@ pub fn json_value_to_arrow(
         builder.append_null(col_idx);
         return;
     }
-    match col_type {
+    let appended = match col_type {
         SimpleType::Number => {
-            if let Some(n) = value.as_f64() {
-                builder.append_f64(col_idx, n);
-            } else if let Some(n) = value.as_i64() {
-                builder.append_i64(col_idx, n);
-            } else if let Some(s) = value.as_str() {
-                // BigQuery/ClickHouse return numbers as strings
-                if let Ok(i) = s.parse::<i64>() {
-                    builder.append_i64(col_idx, i);
-                } else if let Ok(f) = s.parse::<f64>() {
-                    builder.append_f64(col_idx, f);
-                } else {
-                    builder.append_null(col_idx);
-                }
-            } else {
-                builder.append_null(col_idx);
-            }
+            let number = match value {
+                serde_json::Value::Number(n) => n.as_f64(),
+                // BigQuery, ClickHouse, Databricks and Snowflake send strings.
+                serde_json::Value::String(s) => s.parse::<f64>().ok(),
+                _ => None,
+            };
+            number.map(|n| builder.append_f64(col_idx, n)).is_some()
         }
         SimpleType::Boolean => {
-            if let Some(b) = value.as_bool() {
-                builder.append_bool(col_idx, b);
-            } else if let Some(s) = value.as_str() {
-                builder.append_bool(col_idx, s == "1" || s.eq_ignore_ascii_case("true"));
-            } else {
-                builder.append_null(col_idx);
-            }
-        }
-        SimpleType::Date => {
-            if let Some(s) = value.as_str() {
-                if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-                    builder.append_naive_date(col_idx, d);
-                } else {
-                    builder.append_string(col_idx, s); // fallback
+            let boolean = match value {
+                serde_json::Value::Bool(b) => Some(*b),
+                serde_json::Value::String(s) if s == "1" || s.eq_ignore_ascii_case("true") => {
+                    Some(true)
                 }
-            } else {
-                builder.append_null(col_idx);
-            }
-        }
-        SimpleType::Timestamp => {
-            if let Some(s) = value.as_str() {
-                // Try common timestamp formats
-                if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-                    builder.append_naive_datetime(col_idx, dt);
-                } else if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-                    builder.append_naive_datetime(col_idx, dt);
-                } else if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
-                    builder.append_naive_datetime(col_idx, dt);
-                } else if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f") {
-                    builder.append_naive_datetime(col_idx, dt);
-                // RFC3339 with timezone suffix (e.g. "2026-01-15T14:30:00Z" produced by
-                // the ClickHouse coercion path). Strip the timezone and treat as naive.
-                } else if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-                    builder.append_naive_datetime(col_idx, dt.naive_utc());
-                // Epoch-second strings (Snowflake returns timestamps this way)
-                } else if let Ok(f) = s.parse::<f64>() {
-                    let micros = (f * 1_000_000.0) as i64;
-                    builder.append_timestamp_micros(col_idx, micros);
-                } else {
-                    builder.append_string(col_idx, s);
+                serde_json::Value::String(s) if s == "0" || s.eq_ignore_ascii_case("false") => {
+                    Some(false)
                 }
-            } else {
-                builder.append_null(col_idx);
-            }
+                _ => None,
+            };
+            boolean.map(|b| builder.append_bool(col_idx, b)).is_some()
         }
-        SimpleType::TimestampTz => {
-            if let Some(s) = value.as_str() {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-                    builder.append_datetime_utc(col_idx, dt.with_timezone(&Utc));
-                } else if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-                    // Treat as UTC if no timezone info
-                    builder.append_datetime_utc(col_idx, dt.and_utc());
-                } else if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-                    builder.append_datetime_utc(col_idx, dt.and_utc());
-                // Epoch-second strings (Snowflake returns timestamps this way)
-                } else if let Ok(f) = s.parse::<f64>() {
-                    let micros = (f * 1_000_000.0) as i64;
-                    builder.append_timestamp_micros(col_idx, micros);
-                } else {
-                    builder.append_string(col_idx, s);
-                }
-            } else if let Some(epoch_f) = value.as_f64() {
-                // BigQuery returns timestamps as epoch seconds
-                let micros = (epoch_f * 1_000_000.0) as i64;
-                builder.append_timestamp_micros(col_idx, micros);
-            } else {
-                builder.append_null(col_idx);
-            }
-        }
-        SimpleType::Time => {
-            if let Some(s) = value.as_str() {
-                if let Ok(t) = NaiveTime::parse_from_str(s, "%H:%M:%S") {
-                    builder.append_naive_time(col_idx, t);
-                } else if let Ok(t) = NaiveTime::parse_from_str(s, "%H:%M:%S%.f") {
-                    builder.append_naive_time(col_idx, t);
-                } else {
-                    builder.append_string(col_idx, s);
-                }
-            } else {
-                builder.append_null(col_idx);
-            }
-        }
+        SimpleType::Date => value
+            .as_str()
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .map(|d| builder.append_naive_date(col_idx, d))
+            .is_some(),
+        SimpleType::Timestamp => value
+            .as_str()
+            .is_some_and(|s| append_timestamp_text(s, builder, col_idx)),
+        SimpleType::TimestampTz => match value {
+            serde_json::Value::String(s) => append_timestamp_tz_text(s, builder, col_idx),
+            // BigQuery returns timestamps as epoch seconds
+            serde_json::Value::Number(n) => n
+                .as_f64()
+                .map(|f| builder.append_timestamp_micros(col_idx, (f * 1_000_000.0) as i64))
+                .is_some(),
+            _ => false,
+        },
+        SimpleType::Time => value
+            .as_str()
+            .and_then(|s| NaiveTime::parse_from_str(s, "%H:%M:%S%.f").ok())
+            .map(|t| builder.append_naive_time(col_idx, t))
+            .is_some(),
         SimpleType::String | SimpleType::Unknown => {
-            if let Some(s) = value.as_str() {
-                builder.append_string(col_idx, s);
-            } else {
-                builder.append_string(col_idx, &value.to_string());
+            match value.as_str() {
+                Some(s) => builder.append_string(col_idx, s),
+                None => builder.append_string(col_idx, &value.to_string()),
             }
+            true
         }
+    };
+    if !appended {
+        builder.reject(col_idx, col_type.as_str());
     }
+}
+
+/// Append a timestamp without a time zone, returning whether `s` was one.
+fn append_timestamp_text(s: &str, builder: &mut ArrowResultBuilder, col_idx: usize) -> bool {
+    // RFC3339 with a timezone suffix (e.g. "2026-01-15T14:30:00Z", produced by
+    // the ClickHouse coercion path) is stripped of the zone and treated as naive.
+    let parsed = parse_naive_datetime(s).or_else(|| {
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.naive_utc())
+    });
+    match parsed {
+        Some(dt) => builder.append_naive_datetime(col_idx, dt),
+        // Epoch-second strings
+        None => match epoch_micros(s) {
+            Some(micros) => builder.append_timestamp_micros(col_idx, micros),
+            None => return false,
+        },
+    }
+    true
+}
+
+/// Append a timestamp with a time zone, returning whether `s` was one.
+fn append_timestamp_tz_text(s: &str, builder: &mut ArrowResultBuilder, col_idx: usize) -> bool {
+    // Treated as UTC if it has no zone.
+    let parsed = DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .ok()
+        .or_else(|| parse_naive_datetime(s).map(|dt| dt.and_utc()));
+    match parsed {
+        Some(dt) => builder.append_datetime_utc(col_idx, dt),
+        None => match epoch_micros(s) {
+            Some(micros) => builder.append_timestamp_micros(col_idx, micros),
+            None => return false,
+        },
+    }
+    true
+}
+
+/// `2026-01-02 03:04:05`, with `T` or a space and an optional fraction.
+fn parse_naive_datetime(s: &str) -> Option<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f"))
+        .ok()
+}
+
+/// Microseconds in a string of seconds since the epoch.
+fn epoch_micros(seconds: &str) -> Option<i64> {
+    let seconds: f64 = seconds.parse().ok()?;
+    seconds
+        .is_finite()
+        .then_some((seconds * 1_000_000.0) as i64)
 }
 
 // ---------------------------------------------------------------------------
@@ -852,8 +873,6 @@ mod tests {
 
         builder.append_string(0, "42.5");
         builder.finish_row();
-        builder.append_string(0, "not_a_number");
-        builder.finish_row();
 
         let batch = builder.finish().unwrap();
         let arr = batch
@@ -862,7 +881,18 @@ mod tests {
             .downcast_ref::<Float64Array>()
             .unwrap();
         assert!((arr.value(0) - 42.5).abs() < f64::EPSILON);
-        assert!(arr.is_null(1));
+    }
+
+    #[test]
+    fn text_that_is_not_a_number_fails_the_batch_naming_the_column() {
+        let columns = make_columns(&[("num", SimpleType::Number)]);
+        let mut builder = ArrowResultBuilder::new(&columns);
+
+        builder.append_string(0, "not_a_number");
+        builder.finish_row();
+
+        let error = builder.finish().unwrap_err().to_string();
+        assert!(error.contains("column \"num\""), "{error}");
     }
 
     #[test]
@@ -1276,13 +1306,20 @@ mod tests {
     }
 
     #[test]
-    fn jva_date_malformed_falls_back_to_string() {
-        // Malformed date falls back to append_string, but the builder is Date32
-        // so append_string → append_null on the Date32 builder.
-        let batch = finish_one(SimpleType::Date, &serde_json::json!("not-a-date"));
-        // The Date branch calls append_string as fallback, which on a Date32
-        // builder hits the `other => other.append_null()` arm.
-        assert!(batch.column(0).is_null(0));
+    fn jva_date_malformed_fails_the_batch() {
+        let columns = single_col(SimpleType::Date);
+        let mut builder = ArrowResultBuilder::new(&columns);
+        json_value_to_arrow(
+            &serde_json::json!("not-a-date"),
+            SimpleType::Date,
+            &mut builder,
+            0,
+        );
+        builder.finish_row();
+
+        let error = builder.finish().unwrap_err().to_string();
+        assert!(error.contains("column \"val\""), "{error}");
+        assert!(error.contains("date"), "{error}");
     }
 
     // -- json_value_to_arrow: Timestamp ---------------------------------------

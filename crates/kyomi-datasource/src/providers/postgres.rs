@@ -1,8 +1,7 @@
 //! PostgreSQL datasource provider using `sqlx`.
 //!
 //! Implements query execution for PostgreSQL databases with optional SSH tunnel
-//! support. Connects via `sqlx::PgPool` and maps column types using
-//! [`crate::type_mapping::map_postgres_type_oid`].
+//! support. Connects via `sqlx::PgPool`; values are read by `pg_values`.
 //!
 //! ## Connection Config
 //!
@@ -32,12 +31,12 @@ use std::time::Instant;
 
 use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqlx::{Column, PgPool, Row, TypeInfo};
+use sqlx::{Column, PgPool, Row};
 
+use super::pg_values;
 use crate::provider::{ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus};
 #[cfg(feature = "ssh")]
 use crate::ssh_tunnel::{SshTunnel, SshTunnelConfig};
-use crate::type_mapping::map_postgres_type_oid;
 
 use crate::net_policy::NetworkPolicy;
 use crate::policy_relay::{PolicyRelay, bind_policy_relay};
@@ -282,7 +281,7 @@ impl DatasourceProvider for PostgresProvider {
                     has_more: false,
                     bytes_processed: None,
                     execution_time_ms: Some(start.elapsed().as_millis() as i64),
-                    error: Some(e.to_string()),
+                    error: Some(super::sqlx_common::query_error_message(&e)),
                     record_batch: None,
                     job_id: None,
                 });
@@ -306,21 +305,7 @@ impl DatasourceProvider for PostgresProvider {
         };
 
         // Extract column info from the first row (or the query metadata)
-        let columns = if let Some(first_row) = rows_result.first() {
-            first_row
-                .columns()
-                .iter()
-                .map(|col| {
-                    let oid = col_type_oid(col);
-                    ColumnInfo {
-                        name: col.name().to_string(),
-                        col_type: map_postgres_type_oid(oid),
-                    }
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+        let columns = rows_result.first().map(pg_columns).unwrap_or_default();
 
         // Build Arrow RecordBatch (the sole data path — JSON rows are not populated).
         let mut arrow_builder = if !columns.is_empty() {
@@ -422,18 +407,7 @@ impl DatasourceProvider for PostgresProvider {
                 total_rows,
                 chunk_size,
                 start,
-                |row: &sqlx::postgres::PgRow| {
-                    row.columns()
-                        .iter()
-                        .map(|col| {
-                            let oid = col_type_oid(col);
-                            ColumnInfo {
-                                name: col.name().to_string(),
-                                col_type: map_postgres_type_oid(oid),
-                            }
-                        })
-                        .collect()
-                },
+                pg_columns,
                 |row: &sqlx::postgres::PgRow,
                  columns: &[ColumnInfo],
                  builder: &mut crate::arrow_builder::ArrowResultBuilder| {
@@ -585,110 +559,7 @@ async fn get_total_count(pool: &PgPool, sql: &str) -> Option<i64> {
     }
 }
 
-/// Extract the type OID from a PostgreSQL column.
-///
-/// Uses `PgTypeInfo` to get the OID. Falls back to 0 (unknown) if the
-/// type info is not available.
-fn col_type_oid(col: &sqlx::postgres::PgColumn) -> u32 {
-    // sqlx PgTypeInfo exposes the OID via its name matching.
-    // We map using the type name string since sqlx doesn't expose raw OID directly.
-    let type_info = col.type_info();
-    pg_type_name_to_oid(type_info.name())
-}
-
-/// Map a PostgreSQL type name (as returned by sqlx) to its OID for use with
-/// our `map_postgres_type_oid` function.
-///
-/// sqlx returns type names like "BOOL", "INT4", "TEXT", etc.
-///
-/// Also used by the Redshift provider (which shares the PostgreSQL wire protocol).
-pub(crate) fn pg_type_name_to_oid(name: &str) -> u32 {
-    match name.to_uppercase().as_str() {
-        "BOOL" => 16,
-        "INT2" | "SMALLINT" | "SMALLSERIAL" => 21,
-        "INT4" | "INT" | "INTEGER" | "SERIAL" => 23,
-        "INT8" | "BIGINT" | "BIGSERIAL" => 20,
-        "OID" => 26,
-        "FLOAT4" | "REAL" => 700,
-        "FLOAT8" | "DOUBLE PRECISION" => 701,
-        "NUMERIC" | "DECIMAL" => 1700,
-        "CHAR" | "\"CHAR\"" => 18,
-        "NAME" => 19,
-        "TEXT" => 25,
-        "BPCHAR" => 1042,
-        "VARCHAR" | "CHARACTER VARYING" => 1043,
-        "DATE" => 1082,
-        "TIME" | "TIME WITHOUT TIME ZONE" => 1083,
-        "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => 1114,
-        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => 1184,
-        "JSON" => 114,
-        "JSONB" => 3802,
-        "UUID" => 2950,
-        "TEXT[]" | "_TEXT" => 1009,
-        "VARCHAR[]" | "_VARCHAR" => 1015,
-        "INT8[]" | "_INT8" => 1016,
-        "INT4[]" | "_INT4" => 1007,
-        "INTERVAL" => 1186,
-        "BYTEA" => 17,
-        "MONEY" => 790,
-        _ => 0, // Unknown — will map to SimpleType::Unknown
-    }
-}
-
-/// Extract a value from a PostgreSQL row at the given index and convert to JSON.
-///
-/// Uses the mapped [`SimpleType`] to determine the correct Rust type to
-/// `try_get` from the row. Falls back to `Value::Null` for any extraction error.
-///
-/// Format a PostgreSQL INTERVAL as a human-readable string.
-///
-/// PgInterval stores months, days, and microseconds separately. We produce
-/// the same format PostgreSQL uses in text output (e.g. "1 year 2 mons 3 days 04:05:06").
-fn format_pg_interval(iv: &sqlx::postgres::types::PgInterval) -> String {
-    let mut parts = Vec::new();
-
-    if iv.months != 0 {
-        let years = iv.months / 12;
-        let mons = iv.months % 12;
-        if years != 0 {
-            parts.push(format!(
-                "{years} year{}",
-                if years.abs() != 1 { "s" } else { "" }
-            ));
-        }
-        if mons != 0 {
-            parts.push(format!(
-                "{mons} mon{}",
-                if mons.abs() != 1 { "s" } else { "" }
-            ));
-        }
-    }
-    if iv.days != 0 {
-        parts.push(format!(
-            "{} day{}",
-            iv.days,
-            if iv.days.abs() != 1 { "s" } else { "" }
-        ));
-    }
-    if iv.microseconds != 0 {
-        let total_secs = iv.microseconds / 1_000_000;
-        let hours = total_secs / 3600;
-        let mins = (total_secs % 3600) / 60;
-        let secs = total_secs % 60;
-        parts.push(format!("{hours:02}:{mins:02}:{secs:02}"));
-    }
-
-    if parts.is_empty() {
-        "00:00:00".to_string()
-    } else {
-        parts.join(" ")
-    }
-}
-
 /// Append a PostgreSQL row's values directly to an [`ArrowResultBuilder`].
-///
-/// Native Rust types go directly into Arrow column builders, preserving
-/// date/time/timestamp precision.
 ///
 /// Also used by the Redshift provider (which shares the PostgreSQL wire protocol).
 pub(crate) fn pg_row_to_arrow(
@@ -696,91 +567,24 @@ pub(crate) fn pg_row_to_arrow(
     columns: &[ColumnInfo],
     builder: &mut crate::arrow_builder::ArrowResultBuilder,
 ) {
-    use crate::provider::SimpleType;
-
     for (idx, col) in columns.iter().enumerate() {
-        match col.col_type {
-            SimpleType::Boolean => match row.try_get::<Option<bool>, _>(idx) {
-                Ok(Some(v)) => builder.append_bool(idx, v),
-                _ => builder.append_null(idx),
-            },
-            SimpleType::Number => {
-                // Try i32 → i64 → i16 → f32 → f64 → Decimal → PgMoney
-                if let Ok(Some(v)) = row.try_get::<Option<i32>, _>(idx) {
-                    builder.append_i64(idx, v as i64);
-                } else if let Ok(Some(v)) = row.try_get::<Option<i64>, _>(idx) {
-                    builder.append_i64(idx, v);
-                } else if let Ok(Some(v)) = row.try_get::<Option<i16>, _>(idx) {
-                    builder.append_i64(idx, v as i64);
-                } else if let Ok(Some(v)) = row.try_get::<Option<f32>, _>(idx) {
-                    builder.append_f64(idx, v as f64);
-                } else if let Ok(Some(v)) = row.try_get::<Option<f64>, _>(idx) {
-                    builder.append_f64(idx, v);
-                } else if let Ok(Some(v)) = row.try_get::<Option<rust_decimal::Decimal>, _>(idx) {
-                    if let Ok(f) = v.to_string().parse::<f64>() {
-                        builder.append_f64(idx, f);
-                    } else {
-                        builder.append_null(idx);
-                    }
-                } else if let Ok(Some(v)) =
-                    row.try_get::<Option<sqlx::postgres::types::PgMoney>, _>(idx)
-                {
-                    builder.append_f64(idx, v.0 as f64 / 100.0);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
-            SimpleType::String => {
-                if let Ok(Some(v)) = row.try_get::<Option<String>, _>(idx) {
-                    builder.append_string(idx, &v);
-                } else if let Ok(Some(v)) =
-                    row.try_get::<Option<sqlx::postgres::types::PgInterval>, _>(idx)
-                {
-                    builder.append_string(idx, &format_pg_interval(&v));
-                } else if let Ok(Some(v)) = row.try_get::<Option<Vec<u8>>, _>(idx) {
-                    builder.append_string(idx, &format!("\\x{}", hex::encode(&v)));
-                } else {
-                    builder.append_null(idx);
-                }
-            }
-            SimpleType::Date => {
-                if let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveDate>, _>(idx) {
-                    builder.append_naive_date(idx, v);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
-            SimpleType::Time => {
-                if let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveTime>, _>(idx) {
-                    builder.append_naive_time(idx, v);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
-            SimpleType::Timestamp => {
-                if let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveDateTime>, _>(idx) {
-                    builder.append_naive_datetime(idx, v);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
-            SimpleType::TimestampTz => {
-                if let Ok(Some(v)) = row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(idx) {
-                    builder.append_datetime_utc(idx, v);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
-            SimpleType::Unknown => {
-                if let Ok(Some(v)) = row.try_get::<Option<String>, _>(idx) {
-                    builder.append_string(idx, &v);
-                } else {
-                    builder.append_null(idx);
-                }
-            }
+        match row.try_get_raw(idx) {
+            Ok(value) => pg_values::append(builder, idx, col.col_type, value),
+            Err(e) => builder.reject(idx, &e.to_string()),
         }
     }
     builder.finish_row();
+}
+
+/// Column metadata for a PostgreSQL row.
+pub(crate) fn pg_columns(row: &sqlx::postgres::PgRow) -> Vec<ColumnInfo> {
+    row.columns()
+        .iter()
+        .map(|col| ColumnInfo {
+            name: col.name().to_string(),
+            col_type: pg_values::column_type(col.type_info()),
+        })
+        .collect()
 }
 
 /// Parse PostgreSQL error for line/column position.
@@ -870,24 +674,6 @@ mod tests {
         ));
         // Unknown defaults to Require
         assert!(matches!(parse_pg_ssl_mode("unknown"), PgSslMode::Require));
-    }
-
-    #[test]
-    fn pg_type_name_to_oid_common_types() {
-        assert_eq!(pg_type_name_to_oid("BOOL"), 16);
-        assert_eq!(pg_type_name_to_oid("INT4"), 23);
-        assert_eq!(pg_type_name_to_oid("INT8"), 20);
-        assert_eq!(pg_type_name_to_oid("TEXT"), 25);
-        assert_eq!(pg_type_name_to_oid("VARCHAR"), 1043);
-        assert_eq!(pg_type_name_to_oid("TIMESTAMP"), 1114);
-        assert_eq!(pg_type_name_to_oid("TIMESTAMPTZ"), 1184);
-        assert_eq!(pg_type_name_to_oid("UUID"), 2950);
-        assert_eq!(pg_type_name_to_oid("JSONB"), 3802);
-    }
-
-    #[test]
-    fn pg_type_name_unknown() {
-        assert_eq!(pg_type_name_to_oid("SOME_CUSTOM_TYPE"), 0);
     }
 
     #[test]

@@ -28,6 +28,9 @@ pub(crate) mod aws_sigv4;
 
 // Provider modules
 #[cfg(feature = "postgres")]
+pub(crate) mod pg_values;
+
+#[cfg(feature = "postgres")]
 pub mod postgres;
 
 #[cfg(feature = "mysql")]
