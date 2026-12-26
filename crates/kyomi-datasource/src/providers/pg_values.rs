@@ -328,8 +328,7 @@ fn builtin_text(oid: u32, bytes: &[u8]) -> Option<String> {
             if oid == scalar {
                 named_text(name, bytes)
             } else {
-                let delimiter = if name == "BOX" { ';' } else { ',' };
-                array(bytes, delimiter, |_, item| named_text(name, item))
+                named_text(&format!("{name}[]"), bytes)
             }
         }
     }
