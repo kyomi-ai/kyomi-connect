@@ -129,14 +129,19 @@ fn json(array: &ArrayRef, row: usize) -> Result<Value, ArrowError> {
         DataType::Map(_, _) => {
             let entries = array.as_map().value(row);
             let (keys, values) = (entries.column(0), entries.column(1));
+            // A list or struct cannot name a JSON member without being written
+            // as text, which would be escaped again at every level of keys
+            // inside keys, so such a map is a list of pairs.
+            if keys.data_type().is_nested() {
+                return (0..entries.len())
+                    .map(|i| Ok(Value::Array(vec![json(keys, i)?, json(values, i)?])))
+                    .collect();
+            }
             Value::Object(
                 (0..entries.len())
                     .map(|i| {
                         let key = match json(keys, i)? {
                             Value::String(key) => key,
-                            // Writing a list or struct key as JSON would escape
-                            // it again at every level of keys inside keys.
-                            Value::Array(_) | Value::Object(_) => display(keys, i)?,
                             other => other.to_string(),
                         };
                         Ok((key, json(values, i)?))
@@ -171,6 +176,7 @@ fn hex(bytes: &[u8]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use arrow::array::builder::{ListBuilder, StringBuilder};
     use arrow::array::{
         BinaryArray, Int32Array, ListArray, MapArray, StringViewArray, StructArray, UnionArray,
     };
@@ -259,5 +265,31 @@ mod tests {
         let text = as_text(&keys).unwrap();
 
         assert!(text.value(0).len() < 2_000, "{}", text.value(0).len());
+    }
+
+    #[test]
+    fn map_keys_that_print_alike_both_show() {
+        let mut keys = ListBuilder::new(StringBuilder::new());
+        keys.append_value([Some("a, b")]);
+        keys.append_value([Some("a"), Some("b")]);
+        let keys: ArrayRef = Arc::new(keys.finish());
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("keys", keys.data_type().clone(), false)),
+                keys,
+            ),
+            (
+                Arc::new(Field::new("values", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec!["1", "2"])) as ArrayRef,
+            ),
+        ]);
+        let field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let offsets = OffsetBuffer::from_lengths([2]);
+        let map: ArrayRef = Arc::new(MapArray::new(field, offsets, entries, None, false));
+
+        assert_eq!(
+            as_text(&map).unwrap().value(0),
+            r#"[[["a, b"],"1"],[["a","b"],"2"]]"#
+        );
     }
 }

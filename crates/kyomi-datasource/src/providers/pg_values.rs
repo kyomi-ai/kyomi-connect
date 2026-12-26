@@ -140,7 +140,8 @@ fn append_bytes(
 fn text(info: &PgTypeInfo, bytes: &[u8], levels: u8) -> Option<String> {
     let levels = levels.checked_sub(1)?;
     match info.kind() {
-        PgTypeKind::Domain(base) => text(base, bytes, levels),
+        // A domain is its base type, not a value inside it.
+        PgTypeKind::Domain(base) => text(base, bytes, levels + 1),
         PgTypeKind::Enum(_) => utf8(bytes),
         PgTypeKind::Array(element) => {
             let delimiter = if element.name() == "BOX" { ';' } else { ',' };
@@ -663,6 +664,10 @@ fn array(
 ) -> Option<String> {
     let mut r = Reader(bytes);
     let ndim = usize::try_from(r.i32()?).ok()?;
+    // PostgreSQL's `MAXDIM`.
+    if ndim > 6 {
+        return None;
+    }
     let _has_null = r.i32()?;
     let oid = r.u32()?;
     let dims = (0..ndim)
@@ -827,7 +832,7 @@ fn tsquery_node(r: &mut Reader<'_>) -> Option<QueryNode> {
 /// operand and then its left one. A query is as deep as it has terms, so it is
 /// written with a stack of its own and needs no depth limit.
 fn tsquery(r: &mut Reader<'_>) -> Option<String> {
-    let count = r.i32()?;
+    let count = usize::try_from(r.i32()?).ok()?;
     let nodes = (0..count)
         .map(|_| tsquery_node(r))
         .collect::<Option<Vec<_>>>()?;
@@ -928,7 +933,7 @@ fn hstore(r: &mut Reader<'_>) -> Option<String> {
 
 /// pgvector's `vector`: a dimension count, an unused word, then `float4`s.
 fn vector(r: &mut Reader<'_>) -> Option<String> {
-    let dimensions = r.i16()?;
+    let dimensions = u16::try_from(r.i16()?).ok()?;
     let _unused = r.i16()?;
     let items = (0..dimensions)
         .map(|_| Some(float(f32::from_bits(r.u32()?))))
@@ -1031,6 +1036,14 @@ mod tests {
             named_text("INT4[]", &int_array(&[]), MAX_DEPTH).as_deref(),
             Some("{}")
         );
+    }
+
+    #[test]
+    fn counts_and_dimensions_postgres_cannot_send_are_refused() {
+        let negative = (-1i32).to_be_bytes();
+        assert_eq!(named_text("TSQUERY", &negative, MAX_DEPTH), None);
+        assert_eq!(named_text("VECTOR", &negative, MAX_DEPTH), None);
+        assert_eq!(named_text("INT4[]", &int_array(&[1; 7]), MAX_DEPTH), None);
     }
 
     #[test]

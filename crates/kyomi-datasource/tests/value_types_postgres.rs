@@ -233,6 +233,45 @@ async fn an_altered_composite_type_is_never_read_as_the_old_one() {
     }
 }
 
+/// A domain is its base type, so it adds no level.
+#[tokio::test]
+#[ignore]
+async fn domains_between_composites_add_no_level() {
+    let db = postgres().await;
+    let db = db.as_ref();
+    execute(db, "DROP TYPE IF EXISTS vt_level1 CASCADE").await;
+    execute(db, "DROP DOMAIN IF EXISTS vt_domain1 CASCADE").await;
+    execute(db, "CREATE TYPE vt_level1 AS (a int)").await;
+    for level in 2..=10 {
+        let below = level - 1;
+        execute(
+            db,
+            &format!("CREATE DOMAIN vt_domain{below} AS vt_level{below}"),
+        )
+        .await;
+        execute(
+            db,
+            &format!("CREATE TYPE vt_level{level} AS (a vt_domain{below})"),
+        )
+        .await;
+    }
+    let value = format!(
+        "{}1{}",
+        "ROW(".repeat(10),
+        (1..=10)
+            .map(|level| {
+                if level == 10 {
+                    ")::vt_level10".to_string()
+                } else {
+                    format!(")::vt_level{level}::vt_domain{level}")
+                }
+            })
+            .collect::<String>()
+    );
+    let psql = cell(db, &format!("({value})::text")).await.unwrap();
+    assert_eq!(cell(db, &value).await, Ok(psql));
+}
+
 /// A query nesting a `tsquery` 20,000 operators deep.
 const DEEP_TSQUERY: &str = "(WITH RECURSIVE t(i, q) AS (SELECT 1, 'a'::tsquery UNION ALL \
      SELECT i + 1, !! q FROM t WHERE i < 20000) SELECT q FROM t WHERE i = 20000)";
