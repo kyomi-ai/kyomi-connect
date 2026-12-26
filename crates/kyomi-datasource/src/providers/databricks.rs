@@ -56,8 +56,8 @@ const STATEMENT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub struct DatabricksProvider {
     /// HTTP client for making requests.
     client: reqwest::Client,
-    /// Databricks workspace hostname.
-    server_hostname: String,
+    /// Workspace API origin, `https://{server_hostname}`.
+    api_base: String,
     /// Bearer token for API authentication (PAT or OAuth token).
     token: String,
     /// SQL warehouse ID extracted from the HTTP path.
@@ -186,7 +186,7 @@ impl DatabricksProvider {
 
         Ok(Self {
             client,
-            server_hostname,
+            api_base: format!("https://{server_hostname}"),
             token,
             warehouse_id,
             catalog,
@@ -196,22 +196,22 @@ impl DatabricksProvider {
 
     /// Build the SQL statements API URL.
     fn statements_url(&self) -> String {
-        format!("https://{}/api/2.0/sql/statements", self.server_hostname)
+        format!("{}/api/2.0/sql/statements", self.api_base)
     }
 
     /// Build the URL for getting a specific statement's status.
     fn statement_url(&self, statement_id: &str) -> String {
         format!(
-            "https://{}/api/2.0/sql/statements/{statement_id}",
-            self.server_hostname
+            "{}/api/2.0/sql/statements/{statement_id}",
+            self.api_base
         )
     }
 
     /// Build the URL for fetching a result chunk.
     fn chunk_url(&self, statement_id: &str, chunk_index: u64) -> String {
         format!(
-            "https://{}/api/2.0/sql/statements/{statement_id}/result/chunks/{chunk_index}",
-            self.server_hostname
+            "{}/api/2.0/sql/statements/{statement_id}/result/chunks/{chunk_index}",
+            self.api_base
         )
     }
 
@@ -581,7 +581,7 @@ impl DatasourceProvider for DatabricksProvider {
         let warehouse_id = self.warehouse_id.clone();
         let catalog = self.catalog.clone();
         let schema = self.schema.clone();
-        let server_hostname = self.server_hostname.clone();
+        let api_base = self.api_base.clone();
         let sql = sql.to_string();
 
         let (tx, stream) = super::sqlx_common::make_arrow_stream_channel();
@@ -686,7 +686,7 @@ impl DatasourceProvider for DatabricksProvider {
                             };
 
                         let poll_url = format!(
-                            "https://{server_hostname}/api/2.0/sql/statements/{statement_id}"
+                            "{api_base}/api/2.0/sql/statements/{statement_id}"
                         );
                         let deadline = Instant::now() + STATEMENT_POLL_TIMEOUT;
 
@@ -879,7 +879,7 @@ impl DatasourceProvider for DatabricksProvider {
             // Fetch additional chunks.
             while let Some(ci) = next_chunk {
                 let chunk_url = format!(
-                    "https://{server_hostname}/api/2.0/sql/statements/{statement_id}/result/chunks/{ci}"
+                    "{api_base}/api/2.0/sql/statements/{statement_id}/result/chunks/{ci}"
                 );
 
                 let chunk_resp = match tokio::time::timeout(
@@ -1206,6 +1206,9 @@ pub(crate) fn databricks_row_to_arrow(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod partial_results_tests;
 
 #[cfg(test)]
 mod tests {

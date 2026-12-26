@@ -1,0 +1,57 @@
+//! A response that reports an exception is an error, whatever rows it carries.
+
+use super::*;
+use futures_util::StreamExt;
+use serde_json::json;
+use wiremock::matchers::{body_string_contains, method};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// ClickHouse with `http_write_exception_in_output_format=1` ends a failed
+/// query with valid JSON: the rows sent so far and an `exception`.
+#[tokio::test]
+async fn exception_in_the_response_body_fails() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("timezone"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("UTC"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "meta": [{"name": "n", "type": "String"}],
+            "data": [["1"]],
+            "exception": "Code: 395. DB::Exception: boom",
+        })))
+        .mount(&server)
+        .await;
+    let url = reqwest::Url::parse(&server.uri()).unwrap();
+    let provider = ClickHouseProvider::new(
+        &json!({"host": url.host_str().unwrap(), "port": url.port().unwrap(), "database": "d"}),
+        &json!({"username": "u", "password": "p"}),
+    )
+    .await
+    .unwrap();
+
+    let result = provider
+        .execute_query("SELECT n FROM t", None, None, false, None)
+        .await
+        .unwrap();
+    assert_eq!(result.status, QueryStatus::Error);
+
+    let mut stream = provider
+        .execute_query_stream_arrow("SELECT n FROM t", None, None, false, None)
+        .await
+        .unwrap();
+    let mut failed = false;
+    while let Some(event) = stream.next().await {
+        assert!(
+            !matches!(
+                event,
+                Ok(kyomi_connect_protocol::ArrowStreamEvent::Complete { .. })
+            ),
+            "the stream completed"
+        );
+        failed |= event.is_err();
+    }
+    assert!(failed);
+}

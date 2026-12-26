@@ -83,8 +83,8 @@ enum AuthType {
 pub struct SnowflakeProvider {
     /// HTTP client for making requests.
     client: reqwest::Client,
-    /// Snowflake account identifier (e.g., `xy12345.us-east-1`).
-    account: String,
+    /// Account API origin, `https://{account}.snowflakecomputing.com`.
+    api_base: String,
     /// Bearer token for API requests (session token, OAuth token, or JWT).
     token: String,
     /// How the token was obtained, determines the token type header.
@@ -244,7 +244,7 @@ impl SnowflakeProvider {
 
         Ok(Self {
             client,
-            account,
+            api_base: format!("https://{account}.snowflakecomputing.com"),
             token,
             auth_type,
             warehouse,
@@ -256,10 +256,7 @@ impl SnowflakeProvider {
 
     /// Build the base URL for the Snowflake SQL API.
     fn statements_url(&self) -> String {
-        format!(
-            "https://{}.snowflakecomputing.com/api/v2/statements",
-            self.account
-        )
+        format!("{}/api/v2/statements", self.api_base)
     }
 
     /// Submit a SQL statement to the Snowflake REST API and wait for results.
@@ -583,7 +580,7 @@ impl DatasourceProvider for SnowflakeProvider {
         let database = self.database.clone();
         let schema = self.schema.clone();
         let role = self.role.clone();
-        let account = self.account.clone();
+        let api_base = self.api_base.clone();
         let sql = sql.to_string();
 
         let (tx, stream) = super::sqlx_common::make_arrow_stream_channel();
@@ -914,7 +911,7 @@ impl DatasourceProvider for SnowflakeProvider {
                 };
 
                 let part_url = format!(
-                    "https://{account}.snowflakecomputing.com/api/v2/statements/{handle}/result?partition={partition_idx}"
+                    "{api_base}/api/v2/statements/{handle}/result?partition={partition_idx}"
                 );
 
                 let mut part_req = client
@@ -1430,6 +1427,9 @@ pub(crate) fn snowflake_row_to_arrow(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod partial_results_tests;
 
 #[cfg(test)]
 mod tests {

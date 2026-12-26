@@ -1,0 +1,210 @@
+//! A result that cannot be read whole fails; it never comes back shorter.
+
+use std::io::Write;
+
+use super::*;
+use flate2::{Compression, write::GzEncoder};
+use futures_util::StreamExt;
+use kyomi_connect_protocol::ArrowStreamEvent;
+use serde_json::json;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const STATEMENTS: &str = "/api/v2/statements";
+
+fn provider(server: &MockServer) -> SnowflakeProvider {
+    SnowflakeProvider {
+        client: reqwest::Client::new(),
+        api_base: server.uri(),
+        token: "fixture".into(),
+        auth_type: AuthType::SessionOrOAuth,
+        warehouse: None,
+        database: None,
+        schema: None,
+        role: None,
+    }
+}
+
+/// A finished statement whose partitions announce `row_counts`, with `data`
+/// as partition 0.
+fn statement(row_counts: &[u64], data: serde_json::Value) -> serde_json::Value {
+    let partitions: Vec<_> = row_counts.iter().map(|n| json!({"rowCount": n})).collect();
+    let mut body = json!({
+        "statementHandle": "st",
+        "resultSetMetaData": {
+            "rowType": [{"name": "n", "type": "text"}],
+            "partitionInfo": partitions,
+        },
+    });
+    body["data"] = data;
+    body
+}
+
+async fn server(statement_body: serde_json::Value, partition: Option<ResponseTemplate>) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(STATEMENTS))
+        .respond_with(ResponseTemplate::new(200).set_body_json(statement_body))
+        .mount(&server)
+        .await;
+    if let Some(partition) = partition {
+        Mock::given(method("GET"))
+            .and(path(format!("{STATEMENTS}/st/result")))
+            .and(query_param("partition", "1"))
+            .respond_with(partition)
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+fn two_partitions() -> serde_json::Value {
+    statement(&[1, 1], json!([["1"]]))
+}
+
+fn second_partition() -> Vec<u8> {
+    br#"{"data":[["2"]]}"#.to_vec()
+}
+
+fn gzipped(body: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(body).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn gzip_response(body: Vec<u8>) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-encoding", "gzip")
+        .set_body_raw(body, "application/json")
+}
+
+async fn buffered(server: &MockServer, limit: Option<u32>) -> QueryResult {
+    provider(server)
+        .execute_query("SELECT n FROM t", limit, None, false, None)
+        .await
+        .unwrap()
+}
+
+async fn streamed(server: &MockServer) -> (u64, bool) {
+    let mut stream = provider(server)
+        .execute_query_stream_arrow("SELECT n FROM t", None, None, false, None)
+        .await
+        .unwrap();
+    let (mut rows, mut completed, mut failed) = (0, false, false);
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(ArrowStreamEvent::Complete {
+                total_rows_returned,
+                ..
+            }) => {
+                rows = total_rows_returned;
+                completed = true;
+            }
+            Ok(_) => {}
+            Err(_) => failed = true,
+        }
+    }
+    assert!(completed != failed, "a stream ends in exactly one of the two");
+    (rows, failed)
+}
+
+async fn assert_query_fails(server: &MockServer) {
+    let result = buffered(server, None).await;
+    assert_eq!(
+        result.status,
+        QueryStatus::Error,
+        "returned {:?} rows as a success",
+        result.record_batch.map(|b| b.num_rows())
+    );
+    assert!(streamed(server).await.1, "the stream completed");
+}
+
+async fn assert_both_partitions(response: ResponseTemplate) {
+    let server = server(two_partitions(), Some(response)).await;
+    assert_eq!(buffered(&server, None).await.record_batch.unwrap().num_rows(), 2);
+    assert_eq!(streamed(&server).await, (2, false));
+}
+
+#[tokio::test]
+async fn every_partition_is_read() {
+    assert_both_partitions(
+        ResponseTemplate::new(200).set_body_raw(second_partition(), "application/json"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn gzipped_partition_is_read() {
+    assert_both_partitions(gzip_response(gzipped(&second_partition()))).await;
+}
+
+#[tokio::test]
+async fn partitions_are_read_only_up_to_the_limit() {
+    // Partition 1 has no mock: asking for it would fail the query.
+    let server = server(two_partitions(), None).await;
+    let result = buffered(&server, Some(1)).await;
+    assert_eq!(result.status, QueryStatus::Success);
+    assert_eq!(result.record_batch.unwrap().num_rows(), 1);
+    assert!(result.has_more);
+}
+
+#[tokio::test]
+async fn gzipped_partition_cut_short_fails() {
+    let mut body = gzipped(&second_partition());
+    body.truncate(body.len() - 6);
+    assert_query_fails(&server(two_partitions(), Some(gzip_response(body))).await).await;
+}
+
+#[tokio::test]
+async fn partition_with_http_error_status_fails() {
+    let partition = ResponseTemplate::new(500).set_body_json(json!({"message": "boom"}));
+    assert_query_fails(&server(two_partitions(), Some(partition)).await).await;
+}
+
+#[tokio::test]
+async fn partition_without_the_rows_it_announces_fails() {
+    let partition = ResponseTemplate::new(200).set_body_json(json!({}));
+    assert_query_fails(&server(two_partitions(), Some(partition)).await).await;
+}
+
+#[tokio::test]
+async fn first_partition_without_the_rows_it_announces_fails() {
+    let mut body = statement(&[1], json!(null));
+    body.as_object_mut().unwrap().remove("data");
+    assert_query_fails(&server(body, None).await).await;
+}
+
+#[tokio::test]
+async fn empty_partition_without_data_is_an_empty_success() {
+    let mut body = statement(&[0], json!(null));
+    body.as_object_mut().unwrap().remove("data");
+    let server = server(body, None).await;
+    let result = buffered(&server, None).await;
+    assert_eq!(result.status, QueryStatus::Success);
+    assert_eq!(result.record_batch.unwrap().num_rows(), 0);
+    assert_eq!(streamed(&server).await, (0, false));
+}
+
+/// Snowflake reports a failed asynchronous statement as HTTP 422 with no
+/// `status` field.
+#[tokio::test]
+async fn failed_statement_found_while_polling_fails() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(STATEMENTS))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_json(json!({"code": "333334", "statementHandle": "st"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{STATEMENTS}/st")))
+        .respond_with(
+            ResponseTemplate::new(422)
+                .set_body_json(json!({"code": "000904", "message": "invalid identifier"})),
+        )
+        .mount(&server)
+        .await;
+    assert_query_fails(&server).await;
+}

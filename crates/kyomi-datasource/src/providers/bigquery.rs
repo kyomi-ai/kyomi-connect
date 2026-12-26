@@ -1760,6 +1760,9 @@ fn format_bytes(bytes: i64) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod partial_results_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

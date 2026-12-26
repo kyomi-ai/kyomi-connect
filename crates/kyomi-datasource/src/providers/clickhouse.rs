@@ -996,6 +996,9 @@ fn parse_clickhouse_error_location(error_msg: &str, sql: &str) -> (Option<u32>, 
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod partial_results_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

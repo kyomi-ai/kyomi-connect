@@ -625,3 +625,6 @@ impl DatasourceProvider for FlareDbProvider {
         tracing::debug!("FlareDB provider closed");
     }
 }
+
+#[cfg(test)]
+mod partial_results_tests;
