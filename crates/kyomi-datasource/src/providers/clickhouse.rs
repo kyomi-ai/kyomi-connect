@@ -257,9 +257,13 @@ impl ClickHouseProvider {
                     .await?;
                 let success = response.status().is_success();
                 let body = response.text().await.unwrap_or_default();
+                // The server refused the request itself, e.g. the password.
+                if !success {
+                    return Err(Error::Internal(body));
+                }
                 match body.trim() {
-                    "0" if success => Ok(true),
-                    "1" if success => Ok(false),
+                    "0" => Ok(true),
+                    "1" => Ok(false),
                     other => Err(Error::Internal(format!(
                         "Could not read whether ClickHouse lets this user change settings: {other}"
                     ))),

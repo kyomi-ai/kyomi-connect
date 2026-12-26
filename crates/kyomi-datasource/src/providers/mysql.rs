@@ -620,13 +620,9 @@ fn binary_text(bytes: Vec<u8>) -> String {
         {
             text
         }
-        Ok(text) => hex_text(text.as_bytes()),
-        Err(e) => hex_text(e.as_bytes()),
+        Ok(text) => super::hex_literal(text.as_bytes()),
+        Err(e) => super::hex_literal(e.as_bytes()),
     }
-}
-
-fn hex_text(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode_upper(bytes))
 }
 
 /// Convert a MySQL row directly to Arrow column builders.
@@ -717,7 +713,7 @@ fn append_value(
         SimpleType::String | SimpleType::Unknown => {
             let text = match type_name {
                 // As SQL Server shows its spatial types.
-                "GEOMETRY" => hex_text(&row.try_get_unchecked::<Vec<u8>, _>(idx).ok()?),
+                "GEOMETRY" => super::hex_literal(&row.try_get_unchecked::<Vec<u8>, _>(idx).ok()?),
                 "JSON" => row.try_get_unchecked::<String, _>(idx).ok()?,
                 "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" => {
                     let bytes = row.try_get_unchecked::<Vec<u8>, _>(idx).ok()?;

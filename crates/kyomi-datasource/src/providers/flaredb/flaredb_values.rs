@@ -141,7 +141,8 @@ fn json(array: &ArrayRef, row: usize) -> Result<Value, ArrowError> {
                     .collect::<Result<_, ArrowError>>()?,
             )
         }
-        DataType::Dictionary(_, value_type) => json(&cast(array, value_type)?, row)?,
+        // Unpack this row only, not the whole column for every row.
+        DataType::Dictionary(_, value_type) => json(&cast(&array.slice(row, 1), value_type)?, 0)?,
         DataType::Union(_, _) | DataType::RunEndEncoded(_, _) => {
             return Err(ArrowError::NotYetImplemented(array.data_type().to_string()));
         }
@@ -162,7 +163,7 @@ fn display(array: &ArrayRef, row: usize) -> Result<String, ArrowError> {
 }
 
 fn hex(bytes: &[u8]) -> Value {
-    Value::String(format!("0x{}", hex::encode_upper(bytes)))
+    Value::String(super::super::hex_literal(bytes))
 }
 
 #[cfg(test)]

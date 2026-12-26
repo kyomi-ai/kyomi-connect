@@ -176,16 +176,6 @@ pub(crate) fn map_column_type(ct: ColumnType) -> SimpleType {
     }
 }
 
-/// Simple hex encoding for binary data.
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(2 + bytes.len() * 2);
-    s.push_str("0x");
-    for b in bytes {
-        s.push_str(&format!("{b:02X}"));
-    }
-    s
-}
-
 // ---------------------------------------------------------------------------
 // Arrow conversion
 // ---------------------------------------------------------------------------
@@ -307,7 +297,7 @@ fn tds_text(data: &ColumnData<'static>) -> tiberius::Result<Option<String>> {
             .as_ref()
             .map(|v| AsRef::<str>::as_ref(v.as_ref()).to_string()),
         ColumnData::Guid(v) => v.map(|v| v.to_string()),
-        ColumnData::Binary(v) => v.as_ref().map(|v| hex_encode(v)),
+        ColumnData::Binary(v) => v.as_ref().map(|v| super::hex_literal(v)),
         ColumnData::Bit(v) => v.map(|v| u8::from(v).to_string()),
         ColumnData::U8(v) => v.map(|v| v.to_string()),
         ColumnData::I16(v) => v.map(|v| v.to_string()),
@@ -1052,23 +1042,6 @@ mod tests {
     #[test]
     fn map_column_type_null() {
         assert_eq!(map_column_type(ColumnType::Null), SimpleType::Unknown);
-    }
-
-    // --- hex_encode ---
-
-    #[test]
-    fn hex_encode_empty() {
-        assert_eq!(hex_encode(&[]), "0x");
-    }
-
-    #[test]
-    fn hex_encode_bytes() {
-        assert_eq!(hex_encode(&[0xDE, 0xAD, 0xBE, 0xEF]), "0xDEADBEEF");
-    }
-
-    #[test]
-    fn hex_encode_zeros() {
-        assert_eq!(hex_encode(&[0x00, 0x00]), "0x0000");
     }
 
     // --- column_type_to_type_name ---

@@ -139,7 +139,12 @@ fn text(info: &PgTypeInfo, bytes: &[u8]) -> Option<String> {
             array(bytes, delimiter, |_, item| text(element, item))
         }
         PgTypeKind::Range(element) => range(bytes, |item| text(element, item)),
-        PgTypeKind::Composite(fields) => record(bytes, |i, _, item| text(&fields.get(i)?.1, item)),
+        // The fields are as this connection first read them. A field whose type
+        // has changed since is refused rather than read as the old one.
+        PgTypeKind::Composite(fields) => record(bytes, |i, oid, item| {
+            let field = &fields.get(i)?.1;
+            (field.oid()?.0 == oid).then(|| text(field, item)).flatten()
+        }),
         PgTypeKind::Simple | PgTypeKind::Pseudo => named_text(info.name(), bytes),
     }
 }
@@ -252,66 +257,82 @@ fn named_text(name: &str, bytes: &[u8]) -> Option<String> {
         "TSQUERY" => tsquery(&mut r)?,
         "HSTORE" => hstore(&mut r)?,
         "VECTOR" => vector(&mut r)?,
-        "RECORD" => record(bytes, |_, oid, item| named_text(builtin_name(oid)?, item))?,
+        "RECORD" => record(bytes, |_, oid, item| builtin_text(oid, item))?,
         _ => return None,
     };
     Some(out)
 }
 
-/// The name of a built-in type an anonymous record or array refers to by OID.
-fn builtin_name(oid: u32) -> Option<&'static str> {
-    Some(match oid {
-        16 => "BOOL",
-        17 => "BYTEA",
-        18 => "\"CHAR\"",
-        19 => "NAME",
-        20 => "INT8",
-        21 => "INT2",
-        23 => "INT4",
-        25 => "TEXT",
-        26 => "OID",
-        114 => "JSON",
-        142 => "XML",
-        600 => "POINT",
-        650 => "CIDR",
-        700 => "FLOAT4",
-        701 => "FLOAT8",
-        705 => "UNKNOWN",
-        774 => "MACADDR8",
-        790 => "MONEY",
-        829 => "MACADDR",
-        869 => "INET",
-        1042 => "CHAR",
-        1043 => "VARCHAR",
-        1082 => "DATE",
-        1083 => "TIME",
-        1114 => "TIMESTAMP",
-        1184 => "TIMESTAMPTZ",
-        1186 => "INTERVAL",
-        1266 => "TIMETZ",
-        1560 => "BIT",
-        1562 => "VARBIT",
-        1700 => "NUMERIC",
-        199 => "JSON[]",
-        1000 => "BOOL[]",
-        1005 => "INT2[]",
-        1007 => "INT4[]",
-        1009 => "TEXT[]",
-        1015 => "VARCHAR[]",
-        1016 => "INT8[]",
-        1021 => "FLOAT4[]",
-        1022 => "FLOAT8[]",
-        1115 => "TIMESTAMP[]",
-        1182 => "DATE[]",
-        1185 => "TIMESTAMPTZ[]",
-        1231 => "NUMERIC[]",
-        2951 => "UUID[]",
-        3807 => "JSONB[]",
-        2249 => "RECORD",
-        2950 => "UUID",
-        3802 => "JSONB",
-        _ => return None,
-    })
+/// The built-in types an anonymous record can hold, as `pg_type` numbers them:
+/// name, OID, and the OID of its array type.
+#[rustfmt::skip]
+const BUILTIN_TYPES: &[(&str, u32, u32)] = &[
+    ("BOOL", 16, 1000),
+    ("BYTEA", 17, 1001),
+    ("\"CHAR\"", 18, 1002),
+    ("NAME", 19, 1003),
+    ("INT8", 20, 1016),
+    ("INT2", 21, 1005),
+    ("INT4", 23, 1007),
+    ("TEXT", 25, 1009),
+    ("OID", 26, 1028),
+    ("TID", 27, 1010),
+    ("XID", 28, 1011),
+    ("CID", 29, 1012),
+    ("JSON", 114, 199),
+    ("XML", 142, 143),
+    ("POINT", 600, 1017),
+    ("LSEG", 601, 1018),
+    ("PATH", 602, 1019),
+    ("BOX", 603, 1020),
+    ("POLYGON", 604, 1027),
+    ("LINE", 628, 629),
+    ("CIDR", 650, 651),
+    ("FLOAT4", 700, 1021),
+    ("FLOAT8", 701, 1022),
+    ("CIRCLE", 718, 719),
+    ("MACADDR8", 774, 775),
+    ("MONEY", 790, 791),
+    ("MACADDR", 829, 1040),
+    ("INET", 869, 1041),
+    ("CHAR", 1042, 1014),
+    ("VARCHAR", 1043, 1015),
+    ("DATE", 1082, 1182),
+    ("TIME", 1083, 1183),
+    ("TIMESTAMP", 1114, 1115),
+    ("TIMESTAMPTZ", 1184, 1185),
+    ("INTERVAL", 1186, 1187),
+    ("TIMETZ", 1266, 1270),
+    ("BIT", 1560, 1561),
+    ("VARBIT", 1562, 1563),
+    ("NUMERIC", 1700, 1231),
+    ("REGCLASS", 2205, 2210),
+    ("UUID", 2950, 2951),
+    ("PG_LSN", 3220, 3221),
+    ("TSVECTOR", 3614, 3643),
+    ("TSQUERY", 3615, 3645),
+    ("JSONB", 3802, 3807),
+    ("JSONPATH", 4072, 4073),
+    ("XID8", 5069, 271),
+];
+
+/// The text of a value an anonymous record refers to by OID.
+fn builtin_text(oid: u32, bytes: &[u8]) -> Option<String> {
+    match oid {
+        705 => utf8(bytes),
+        2249 => named_text("RECORD", bytes),
+        _ => {
+            let &(name, scalar, _) = BUILTIN_TYPES
+                .iter()
+                .find(|(_, scalar, array)| oid == *scalar || oid == *array)?;
+            if oid == scalar {
+                named_text(name, bytes)
+            } else {
+                let delimiter = if name == "BOX" { ';' } else { ',' };
+                array(bytes, delimiter, |_, item| named_text(name, item))
+            }
+        }
+    }
 }
 
 /// A cursor over a value's bytes, in network byte order.
@@ -593,7 +614,7 @@ fn points(r: &mut Reader<'_>) -> Option<String> {
     Some(points.join(","))
 }
 
-/// Quote `item` for an array or range when PostgreSQL would.
+/// Quote `item` for an array when PostgreSQL would.
 fn quoted(item: &str, special: &[char]) -> String {
     let needs = item.is_empty()
         || item.eq_ignore_ascii_case("null")
@@ -602,6 +623,20 @@ fn quoted(item: &str, special: &[char]) -> String {
             .any(|c| c == '"' || c == '\\' || c.is_ascii_whitespace() || special.contains(&c));
     if needs {
         format!("\"{}\"", item.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        item.to_string()
+    }
+}
+
+/// Quote `item` for a record field or range bound, where PostgreSQL doubles
+/// quotes and backslashes.
+fn doubled(item: &str, special: &[char]) -> String {
+    let needs = item.is_empty()
+        || item
+            .chars()
+            .any(|c| c == '"' || c == '\\' || c.is_ascii_whitespace() || special.contains(&c));
+    if needs {
+        format!("\"{}\"", item.replace('\\', "\\\\").replace('"', "\"\""))
     } else {
         item.to_string()
     }
@@ -663,7 +698,7 @@ fn range(bytes: &[u8], element: impl Fn(&[u8]) -> Option<String>) -> Option<Stri
             return Some(String::new());
         }
         let item = element(r.value()??)?;
-        Some(quoted(&item, &[',', '(', ')', '[', ']']))
+        Some(doubled(&item, &[',', '(', ')', '[', ']']))
     };
     let lower = bound(0x08)?;
     let upper = bound(0x10)?;
@@ -680,18 +715,7 @@ fn record(bytes: &[u8], field: impl Fn(usize, u32, &[u8]) -> Option<String>) -> 
         let oid = r.u32()?;
         fields.push(match r.value()? {
             None => String::new(),
-            Some(item) => {
-                let item = field(i, oid, item)?;
-                let needs = item.is_empty()
-                    || item.chars().any(|c| {
-                        matches!(c, '"' | '\\' | '(' | ')' | ',') || c.is_ascii_whitespace()
-                    });
-                if needs {
-                    format!("\"{}\"", item.replace('\\', "\\\\").replace('"', "\"\""))
-                } else {
-                    item
-                }
-            }
+            Some(item) => doubled(&field(i, oid, item)?, &['(', ')', ',']),
         });
     }
     Some(format!("({})", fields.join(",")))

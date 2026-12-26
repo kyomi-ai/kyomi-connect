@@ -39,7 +39,8 @@ async fn create_sample_types(db: &dyn DatasourceProvider) {
         "CREATE EXTENSION IF NOT EXISTS ltree",
         "CREATE EXTENSION IF NOT EXISTS hstore",
         "CREATE EXTENSION IF NOT EXISTS citext",
-        "DROP TYPE IF EXISTS vt_mood, vt_pair CASCADE",
+        "DROP TYPE IF EXISTS vt_mood, vt_pair, vt_textrange CASCADE",
+        "CREATE TYPE vt_textrange AS RANGE (subtype = text)",
         "CREATE TYPE vt_mood AS ENUM ('happy', 'sad')",
         "CREATE TYPE vt_pair AS (a int, b text)",
         "DROP DOMAIN IF EXISTS vt_positive",
@@ -107,6 +108,17 @@ const AS_PSQL: &[&str] = &[
     "ROW(1, 'a b')::vt_pair",
     "ROW(NULL, '')::vt_pair",
     "ROW(1, 'x')",
+    // Range bounds are quoted as record fields are: quotes and backslashes are
+    // doubled, and the word null is only a word.
+    "'[\"a\"\"b\",z)'::vt_textrange",
+    "'[null,z)'::vt_textrange",
+    "'[\"a\\\\b\",z)'::vt_textrange",
+    "'[\"a b\",\"c,d\")'::vt_textrange",
+    // Array types inside an anonymous record.
+    "ROW(ARRAY['1 day'::interval], ARRAY['01:02:03'::time], ARRAY['\\x01'::bytea])",
+    "ROW(ARRAY['10.0.0.1'::inet], ARRAY['10.0.0.0/8'::cidr], ARRAY['{\"a\":1}'::json])",
+    "ROW(ARRAY[box '(1,2),(3,4)'], ARRAY[point '(1,2)'], ARRAY[B'10'::bit(2)])",
+    "ROW(point '(1,2)', '<(1,2),3>'::circle, 'a fat cat'::tsvector, '16/B374D848'::pg_lsn)",
     "'happy'::vt_mood",
     "'a=>1, \"b c\"=>NULL'::hstore",
     "'Top.Science.Astronomy'::ltree",
@@ -126,6 +138,28 @@ const AS_PSQL: &[&str] = &[
 
 /// Types whose shown form differs from `::text`, with the expected cell.
 const EXPECTED: &[(&str, &str)] = &[
+    ("true", "true"),
+    ("'-5'::int2", "-5.0"),
+    ("'-2147483648'::int4", "-2147483648.0"),
+    ("'42'::int8", "42.0"),
+    ("'1.5'::float4", "1.5"),
+    ("'-2.25'::float8", "-2.25"),
+    ("'1234.50'::numeric(10,2)", "1234.5"),
+    ("'1234.50'::money", "1234.5"),
+    ("'some text'::text", "some text"),
+    ("'héllo'::varchar(10)", "héllo"),
+    ("'ab'::char(4)", "ab  "),
+    ("'pg_class'::name", "pg_class"),
+    ("'2026-01-02'::date", "2026-01-02"),
+    (
+        "'2026-01-02 03:04:05.5'::timestamp",
+        "2026-01-02T03:04:05.500",
+    ),
+    (
+        "'2026-01-02 03:04:05.5+02'::timestamptz",
+        "2026-01-02T01:04:05.500Z",
+    ),
+    ("'01:02:03.25'::time", "01:02:03.250000"),
     ("'42'::oid", "42.0"),
     ("'pg_class'::regclass", "1259"),
     ("'NaN'::numeric", "NaN"),
@@ -173,6 +207,29 @@ async fn a_null_of_every_type_stays_blank() {
     for expression in AS_PSQL.iter().chain(EXPECTED.iter().map(|(e, _)| e)) {
         let null = format!("CASE WHEN false THEN {expression} END");
         assert_eq!(cell(db.as_ref(), &null).await, Ok(None), "{null}");
+    }
+}
+
+/// A connection keeps a composite type's fields as it first read them.
+#[tokio::test]
+#[ignore]
+async fn an_altered_composite_type_is_never_read_as_the_old_one() {
+    let db = postgres().await;
+    let db = db.as_ref();
+    execute(db, "DROP TYPE IF EXISTS vt_altered").await;
+    execute(db, "CREATE TYPE vt_altered AS (a int)").await;
+    for _ in 0..20 {
+        assert_eq!(
+            cell(db, "ROW(7)::vt_altered").await,
+            Ok(Some("(7)".to_string()))
+        );
+    }
+    execute(db, "ALTER TYPE vt_altered ALTER ATTRIBUTE a TYPE text").await;
+    for _ in 0..20 {
+        match cell(db, "ROW('abcd')::vt_altered").await {
+            Ok(shown) => assert_eq!(shown, Some("(abcd)".to_string())),
+            Err(error) => assert!(error.contains("vt_altered"), "{error}"),
+        }
     }
 }
 
