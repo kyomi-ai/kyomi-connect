@@ -1340,7 +1340,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_that_stops_without_completing_is_an_error() {
-        let executor = ConnectExecutor {
+        let executor = CommandExecutor {
             provider: Box::new(StopsEarly),
             db_type: "postgres".into(),
         };
