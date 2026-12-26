@@ -49,6 +49,13 @@ const CASES: &[Case] = &[
     ("true", Some("true"), SAME),
     ("'héllo'", Some("héllo"), SAME),
     ("CAST(NULL, 'Nullable(String)')", None, SAME),
+    // Types that hold NULL without saying Nullable first.
+    ("CAST(NULL, 'Variant(String, UInt8)')", None, SAME),
+    ("CAST(NULL, 'Dynamic')", None, SAME),
+    ("CAST(NULL, 'Dynamic(max_types=2)')", None, SAME),
+    ("CAST(NULL, 'Geometry')", None, SAME),
+    ("CAST(NULL, 'SimpleAggregateFunction(anyLast, Nullable(String))')", None, SAME),
+    ("CAST(NULL, 'SimpleAggregateFunction(anyLast, LowCardinality(Nullable(String)))')", None, SAME),
     ("'\u{1d3a}\u{1d41}\u{1d38}\u{1d38}'", Some("\u{1d3a}\u{1d41}\u{1d38}\u{1d38}"), SAME),
     // The one case the read-only format cannot tell apart.
     ("toNullable('\u{1d3a}\u{1d41}\u{1d38}\u{1d38}')", Some("\u{1d3a}\u{1d41}\u{1d38}\u{1d38}"), Some(None)),

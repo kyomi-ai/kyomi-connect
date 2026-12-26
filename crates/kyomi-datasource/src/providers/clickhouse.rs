@@ -831,8 +831,6 @@ fn urlencoded(s: &str) -> String {
     utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
 }
 
-/// Coerce a JSON value to the correct type based on column metadata.
-///
 /// The response format asked of ClickHouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResultFormat {
@@ -880,10 +878,7 @@ fn parse_meta(parsed: &Value) -> (Vec<ColumnInfo>, Vec<String>) {
 /// removed and zoned `DateTime64` values moved to UTC.
 fn parse_rows(parsed: &Value, types: &[String], format: ResultFormat) -> Vec<Vec<Value>> {
     let zones: Vec<Option<chrono_tz::Tz>> = types.iter().map(|t| datetime64_zone(t)).collect();
-    let nullable: Vec<bool> = types
-        .iter()
-        .map(|t| t.starts_with("Nullable(") || t.starts_with("LowCardinality(Nullable("))
-        .collect();
+    let nullable: Vec<bool> = types.iter().map(|t| holds_null(t)).collect();
     parsed
         .get("data")
         .and_then(|d| d.as_array())
@@ -895,8 +890,8 @@ fn parse_rows(parsed: &Value, types: &[String], format: ResultFormat) -> Vec<Vec
                         .iter()
                         .enumerate()
                         .map(|(i, cell)| {
-                            // Only a Nullable column can hold NULL, so anywhere
-                            // else that text is the value itself.
+                            // Where a column cannot hold NULL, that text is the
+                            // value itself.
                             if format == ResultFormat::Strings
                                 && nullable.get(i) == Some(&true)
                                 && cell.as_str() == Some(STRINGS_FORMAT_NULL)
@@ -914,6 +909,39 @@ fn parse_rows(parsed: &Value, types: &[String], format: ResultFormat) -> Vec<Vec
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The type whose values a column holds: `T` of
+/// `SimpleAggregateFunction(f, T)`, and any other type itself.
+fn stored_type(type_name: &str) -> &str {
+    let Some(arguments) = type_name
+        .strip_prefix("SimpleAggregateFunction(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return type_name;
+    };
+    // The function may take parameters of its own, so the type starts after the
+    // first comma outside brackets.
+    let mut depth = 0_i32;
+    for (i, c) in arguments.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => return arguments[i + 1..].trim_start(),
+            _ => {}
+        }
+    }
+    type_name
+}
+
+/// Whether a column of this type can hold `NULL`. `Geometry` is a `Variant`.
+fn holds_null(type_name: &str) -> bool {
+    let stored = stored_type(type_name);
+    let stored = stored.strip_prefix("LowCardinality(").unwrap_or(stored);
+    matches!(stored, "Dynamic" | "Geometry")
+        || ["Nullable(", "Variant(", "Dynamic("]
+            .iter()
+            .any(|kind| stored.starts_with(kind))
 }
 
 /// The time zone a `DateTime64` column type names, e.g.
@@ -939,6 +967,8 @@ fn zoned_to_utc(value: Value, zone: chrono_tz::Tz) -> Value {
     }
 }
 
+/// Coerce a JSON value to the correct type based on column metadata.
+///
 /// ClickHouse JSONCompact returns UInt64/Int64 as JSON strings to avoid
 /// precision loss. This function converts string-encoded numbers and booleans
 /// back to their proper JSON types using the column type information.
@@ -1157,6 +1187,26 @@ mod tests {
         // only ever itself.
         let rows = parse_rows(&parsed, &types, ResultFormat::Json);
         assert_eq!(rows[0][0], Value::String(STRINGS_FORMAT_NULL.into()));
+    }
+
+    #[test]
+    fn strings_format_null_is_read_for_every_type_that_holds_null() {
+        let types = [
+            "Variant(String, UInt8)",
+            "Dynamic",
+            "Dynamic(max_types=2)",
+            "Geometry",
+            "Nullable(Nothing)",
+            "SimpleAggregateFunction(anyLast,Nullable(String))",
+            "SimpleAggregateFunction(anyLast,LowCardinality(Nullable(String)))",
+        ]
+        .map(str::to_string);
+        let row: Vec<&str> = types.iter().map(|_| STRINGS_FORMAT_NULL).collect();
+        let parsed = serde_json::json!({ "data": [row] });
+
+        let rows = parse_rows(&parsed, &types, ResultFormat::Strings);
+
+        assert_eq!(rows[0], vec![Value::Null; types.len()]);
     }
 
     #[test]
