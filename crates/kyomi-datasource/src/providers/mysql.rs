@@ -446,7 +446,7 @@ impl DatasourceProvider for MySqlProvider {
                 None,
             )
             .await
-.and_then(crate::provider::QueryResult::into_success)
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 let items = crate::provider::extract_string_col_from_batch(

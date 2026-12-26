@@ -258,3 +258,11 @@ async fn still_running_without_a_handle_to_poll_fails() {
         .await;
     assert_query_fails(&server).await;
 }
+
+#[tokio::test]
+async fn rows_past_the_limit_from_a_later_partition_are_dropped() {
+    let partition = ResponseTemplate::new(200).set_body_json(json!({"data": [["2"], ["3"]]}));
+    let server = server(statement(&[1, 2], json!([["1"]])), Some(partition)).await;
+    let result = buffered(&server, Some(2)).await;
+    assert_eq!(result.record_batch.unwrap().num_rows(), 2);
+}
