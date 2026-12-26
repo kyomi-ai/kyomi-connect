@@ -13,6 +13,7 @@ async fn provider(server: &MockServer) -> BigQueryProvider {
     BigQueryProvider::new(
         &json!({"auth_mode": "enterprise_oauth", "billing_project": "p"}),
         &json!({"oauth_access_token": "fixture"}),
+        None,
     )
     .await
     .unwrap()
@@ -89,7 +90,10 @@ async fn streamed(server: &MockServer) -> (u64, bool) {
             Err(_) => failed = true,
         }
     }
-    assert!(completed != failed, "a stream ends in exactly one of the two");
+    assert!(
+        completed != failed,
+        "a stream ends in exactly one of the two"
+    );
     (rows, failed)
 }
 

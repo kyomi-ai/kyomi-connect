@@ -85,7 +85,10 @@ async fn streamed(server: &MockServer) -> (u64, bool) {
             Err(_) => failed = true,
         }
     }
-    assert!(completed != failed, "a stream ends in exactly one of the two");
+    assert!(
+        completed != failed,
+        "a stream ends in exactly one of the two"
+    );
     (rows, failed)
 }
 
@@ -103,8 +106,8 @@ async fn assert_query_fails(server: &MockServer) {
 
 #[tokio::test]
 async fn every_chunk_is_read() {
-    let chunk = ResponseTemplate::new(200)
-        .set_body_json(json!({"row_count": 1, "data_array": [["2"]]}));
+    let chunk =
+        ResponseTemplate::new(200).set_body_json(json!({"row_count": 1, "data_array": [["2"]]}));
     let server = server(first_of_two(), Some(chunk)).await;
     assert_eq!(buffered(&server).await.record_batch.unwrap().num_rows(), 2);
     assert_eq!(streamed(&server).await, (2, false));

@@ -276,6 +276,7 @@ impl CommandExecutor {
         };
 
         let mut responses = Vec::new();
+        let mut ended = false;
 
         while let Some(event) = stream.next().await {
             match event {
@@ -311,6 +312,7 @@ impl CommandExecutor {
                     total_chunks,
                     total_rows_returned,
                 }) => {
+                    ended = true;
                     responses.push(ConnectResponse {
                         id: request_id.to_string(),
                         body: ConnectResponseBody::ArrowComplete {
@@ -324,6 +326,7 @@ impl CommandExecutor {
                 }
                 Err(e) => {
                     // Mid-stream error: send Error response and stop
+                    ended = true;
                     responses.push(ConnectResponse {
                         id: request_id.to_string(),
                         body: ConnectResponseBody::Error {
@@ -333,6 +336,17 @@ impl CommandExecutor {
                     break;
                 }
             }
+        }
+
+        // A stream that stops without completing or failing (its task died)
+        // is a failed query, not a shorter result.
+        if !ended {
+            responses.push(ConnectResponse {
+                id: request_id.to_string(),
+                body: ConnectResponseBody::Error {
+                    error: "Query stream ended before the result was complete".into(),
+                },
+            });
         }
 
         responses
@@ -1281,5 +1295,62 @@ mod tests {
 
         assert!(result.containers.is_empty());
         assert!(result.errors.is_empty());
+    }
+
+    /// A provider whose stream delivers only a schema and stops, as when the
+    /// driver's task dies.
+    struct StopsEarly;
+
+    #[async_trait::async_trait]
+    impl DatasourceProvider for StopsEarly {
+        async fn test_connection(&self) -> kyomi_connect_protocol::Result<bool> {
+            Ok(true)
+        }
+
+        async fn execute_query(
+            &self,
+            _sql: &str,
+            _limit: Option<u32>,
+            _offset: Option<u32>,
+            _include_total: bool,
+            _job_id: Option<&str>,
+        ) -> kyomi_connect_protocol::Result<kyomi_datasource::provider::QueryResult> {
+            Ok(kyomi_datasource::provider::QueryResult::success_empty())
+        }
+
+        async fn execute_query_stream_arrow(
+            &self,
+            _sql: &str,
+            _limit: Option<u32>,
+            _offset: Option<u32>,
+            _include_total: bool,
+            _chunk_size: Option<u32>,
+        ) -> kyomi_connect_protocol::Result<kyomi_connect_protocol::ArrowStream> {
+            Ok(Box::pin(futures_util::stream::iter([Ok(
+                ArrowStreamEvent::Schema {
+                    schema_ipc: Vec::new(),
+                    columns: Vec::new(),
+                    total_rows: None,
+                },
+            )])))
+        }
+
+        async fn close(&self) {}
+    }
+
+    #[tokio::test]
+    async fn stream_that_stops_without_completing_is_an_error() {
+        let executor = ConnectExecutor {
+            provider: Box::new(StopsEarly),
+            db_type: "postgres".into(),
+        };
+        let params: QueryParams =
+            serde_json::from_value(serde_json::json!({"sql": "SELECT 1", "format": "arrow"}))
+                .unwrap();
+        let responses = executor.execute_query_streaming_arrow("r", &params).await;
+        assert!(matches!(
+            responses.last().map(|r| &r.body),
+            Some(ConnectResponseBody::Error { .. })
+        ));
     }
 }

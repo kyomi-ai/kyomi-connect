@@ -201,10 +201,7 @@ impl DatabricksProvider {
 
     /// Build the URL for getting a specific statement's status.
     fn statement_url(&self, statement_id: &str) -> String {
-        format!(
-            "{}/api/2.0/sql/statements/{statement_id}",
-            self.api_base
-        )
+        format!("{}/api/2.0/sql/statements/{statement_id}", self.api_base)
     }
 
     /// Build the URL for fetching a result chunk.
@@ -352,81 +349,118 @@ impl DatabricksProvider {
         }
     }
 
-    /// Fetch additional result chunks if the response indicates more data.
-    ///
-    /// Databricks may split large results into chunks. If `result.next_chunk_index`
-    /// exists, we fetch additional chunks and merge them.
+    /// Every row of a finished statement: the inline ones and those of each
+    /// further chunk the result lists.
     async fn fetch_all_chunks(
         &self,
         initial_result: &Value,
         statement_id: &str,
-    ) -> Vec<Vec<Value>> {
-        let mut all_rows: Vec<Vec<Value>> = initial_result
-            .get("result")
-            .and_then(|r| r.get("data_array"))
-            .and_then(|d| d.as_array())
-            .map(|data| {
-                data.iter()
-                    .map(|row| row.as_array().cloned().unwrap_or_default())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // Check for additional chunks
-        let mut next_chunk = initial_result
-            .get("result")
-            .and_then(|r| r.get("next_chunk_index"))
-            .and_then(|idx| idx.as_u64());
+    ) -> Result<Vec<Vec<Value>>, String> {
+        let inline = initial_result.get("result").unwrap_or(&Value::Null);
+        let mut all_rows = inline_rows(inline)?;
+        let mut next_chunk = next_chunk_index(inline);
 
         while let Some(chunk_index) = next_chunk {
             let url = self.chunk_url(statement_id, chunk_index);
-
-            let fetch_result = tokio::time::timeout(crate::DATASOURCE_TIMEOUT_QUERY, async {
-                let response = self
-                    .client
-                    .get(&url)
-                    .bearer_auth(&self.token)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Failed to fetch Databricks chunk {chunk_index}: {e}"))?;
-                let body: Value = response
-                    .json()
-                    .await
-                    .map_err(|e| format!("Failed to parse Databricks chunk {chunk_index}: {e}"))?;
-                Ok::<Value, String>(body)
-            })
-            .await;
-
-            let chunk_body: Value = match fetch_result {
-                Ok(Ok(body)) => body,
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "Databricks chunk fetch failed");
-                    break;
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        "Databricks chunk {chunk_index} fetch timed out after {}s",
-                        crate::DATASOURCE_TIMEOUT_QUERY.as_secs()
-                    );
-                    break;
-                }
-            };
-
-            // Extract rows from this chunk
-            if let Some(data) = chunk_body.get("data_array").and_then(|d| d.as_array()) {
-                for row in data {
-                    all_rows.push(row.as_array().cloned().unwrap_or_default());
-                }
-            }
-
-            // Check for next chunk
-            next_chunk = chunk_body
-                .get("next_chunk_index")
-                .and_then(|idx| idx.as_u64());
+            let chunk = fetch_chunk(&self.client, &url, &self.token, chunk_index).await?;
+            all_rows.extend(chunk_rows(&chunk, chunk_index)?);
+            next_chunk = next_chunk_index(&chunk);
         }
 
-        all_rows
+        check_row_total(initial_result, all_rows.len() as u64)?;
+        Ok(all_rows)
     }
+}
+
+fn next_chunk_index(chunk: &Value) -> Option<u64> {
+    chunk.get("next_chunk_index").and_then(|idx| idx.as_u64())
+}
+
+/// The rows a chunk carries, checked against the `row_count` it states.
+/// A chunk without `data_array` has none.
+fn inline_rows(chunk: &Value) -> Result<Vec<Vec<Value>>, String> {
+    let rows = match chunk.get("data_array") {
+        None => Vec::new(),
+        Some(data) => data
+            .as_array()
+            .ok_or("Databricks result data is not an array")?
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .cloned()
+                    .ok_or("Databricks result row is not an array")
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    match chunk.get("row_count").and_then(|n| n.as_u64()) {
+        Some(count) if count != rows.len() as u64 => Err(format!(
+            "Databricks returned {} of the {count} rows of a result chunk",
+            rows.len()
+        )),
+        _ => Ok(rows),
+    }
+}
+
+/// The rows of a further chunk. The result lists it, so it has rows unless it
+/// says it has none.
+fn chunk_rows(chunk: &Value, chunk_index: u64) -> Result<Vec<Vec<Value>>, String> {
+    if chunk.get("data_array").is_none()
+        && chunk.get("row_count").and_then(|n| n.as_u64()) != Some(0)
+    {
+        return Err(format!("Databricks chunk {chunk_index} has no rows"));
+    }
+    inline_rows(chunk)
+}
+
+/// Fail when the rows read are not the number the manifest announces.
+fn check_row_total(statement: &Value, rows: u64) -> Result<(), String> {
+    match statement
+        .get("manifest")
+        .and_then(|m| m.get("total_row_count"))
+        .and_then(|n| n.as_u64())
+    {
+        Some(total) if total != rows => Err(format!(
+            "Databricks returned {rows} of the {total} rows of the result"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Fetch one result chunk, within the query timeout.
+async fn fetch_chunk(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    chunk_index: u64,
+) -> Result<Value, String> {
+    tokio::time::timeout(crate::DATASOURCE_TIMEOUT_QUERY, async {
+        let response = client
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("Databricks chunk {chunk_index} fetch failed: {e}"))?;
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse Databricks chunk {chunk_index}: {e}"))?;
+        if status.is_client_error() || status.is_server_error() {
+            let msg = body
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("Databricks chunk fetch failed");
+            return Err(format!("Databricks chunk {chunk_index}: {msg}"));
+        }
+        Ok(body)
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "Databricks chunk {chunk_index} fetch timed out after {}s",
+            crate::DATASOURCE_TIMEOUT_QUERY.as_secs()
+        )
+    })?
 }
 
 #[async_trait::async_trait]
@@ -512,7 +546,13 @@ impl DatasourceProvider for DatabricksProvider {
             .and_then(|id| id.as_str())
             .unwrap_or("");
 
-        let rows = self.fetch_all_chunks(&result, statement_id).await;
+        let rows = match self.fetch_all_chunks(&result, statement_id).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(error = %e, "Databricks result fetch failed");
+                return Ok(QueryResult::error(e));
+            }
+        };
 
         // Build Arrow RecordBatch from the JSON rows (sole data path).
         let mut arrow_builder = if !columns.is_empty() {
@@ -527,15 +567,11 @@ impl DatasourceProvider for DatabricksProvider {
             }
         }
 
-        let record_batch = arrow_builder.and_then(|builder| {
-            builder
-                .finish()
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "Databricks Arrow batch construction failed");
-                    e
-                })
-                .ok()
-        });
+        let record_batch =
+            match crate::arrow_builder::finish_query_batch(arrow_builder, "Databricks") {
+                Ok(batch) => batch,
+                Err(e) => return Ok(QueryResult::error(e)),
+            };
 
         let row_count = record_batch.as_ref().map_or(0, |b| b.num_rows());
         let has_more = limit.is_some_and(|lim| row_count == lim as usize);
@@ -685,9 +721,7 @@ impl DatasourceProvider for DatabricksProvider {
                                 }
                             };
 
-                        let poll_url = format!(
-                            "{api_base}/api/2.0/sql/statements/{statement_id}"
-                        );
+                        let poll_url = format!("{api_base}/api/2.0/sql/statements/{statement_id}");
                         let deadline = Instant::now() + STATEMENT_POLL_TIMEOUT;
 
                         loop {
@@ -827,127 +861,27 @@ impl DatasourceProvider for DatabricksProvider {
             let mut chunk_index: u32 = 0;
             let mut total_rows_returned: u64 = 0;
 
-            // Collect inline data and any additional chunks.
-            let mut next_chunk: Option<u64> = result_body
+            // The inline rows, then each further chunk.
+            let inline = result_body
                 .get("result")
-                .and_then(|r| r.get("next_chunk_index"))
-                .and_then(|idx| idx.as_u64());
+                .unwrap_or(&serde_json::Value::Null);
+            let mut next_chunk = next_chunk_index(inline);
+            let mut pending = inline_rows(inline);
 
-            // Inline data_array from the initial result.
-            let inline_rows: Vec<Vec<serde_json::Value>> = result_body
-                .get("result")
-                .and_then(|r| r.get("data_array"))
-                .and_then(|d| d.as_array())
-                .map(|data| {
-                    data.iter()
-                        .map(|row| row.as_array().cloned().unwrap_or_default())
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            if !inline_rows.is_empty() {
-                let mut builder = ArrowResultBuilder::new(&columns);
-                for row in &inline_rows {
-                    databricks_row_to_arrow(row, &columns, &mut builder);
-                }
-                match builder.finish_to_ipc() {
-                    Ok(ipc_bytes) => {
-                        if tx
-                            .send(Ok(ArrowStreamEvent::Batch {
-                                ipc_bytes,
-                                chunk_index,
-                            }))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        chunk_index += 1;
-                        total_rows_returned += inline_rows.len() as u64;
-                    }
+            loop {
+                let rows = match pending {
+                    Ok(rows) => rows,
                     Err(e) => {
                         let _ = tx
-                            .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                "Arrow IPC serialization error: {e}"
-                            ))))
-                            .await;
-                        return;
-                    }
-                }
-            }
-
-            // Fetch additional chunks.
-            while let Some(ci) = next_chunk {
-                let chunk_url = format!(
-                    "{api_base}/api/2.0/sql/statements/{statement_id}/result/chunks/{ci}"
-                );
-
-                let chunk_resp = match tokio::time::timeout(
-                    crate::DATASOURCE_TIMEOUT_QUERY,
-                    client.get(&chunk_url).bearer_auth(&token).send(),
-                )
-                .await
-                {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => {
-                        let _ = tx
-                            .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                "Databricks chunk {ci} fetch failed: {e}"
-                            ))))
-                            .await;
-                        return;
-                    }
-                    Err(_) => {
-                        let _ = tx
-                            .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                "Databricks chunk {ci} fetch timed out after {}s",
-                                crate::DATASOURCE_TIMEOUT_QUERY.as_secs()
-                            ))))
+                            .send(Err(kyomi_connect_protocol::Error::Internal(e)))
                             .await;
                         return;
                     }
                 };
 
-                let chunk_status = chunk_resp.status();
-                let chunk_body: serde_json::Value = match chunk_resp.json().await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = tx
-                            .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                "Failed to parse Databricks chunk {ci}: {e}"
-                            ))))
-                            .await;
-                        return;
-                    }
-                };
-
-                if chunk_status.is_client_error() || chunk_status.is_server_error() {
-                    let msg = chunk_body
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("Databricks chunk fetch failed")
-                        .to_string();
-                    let _ = tx
-                        .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                            "Databricks chunk {ci}: {msg}"
-                        ))))
-                        .await;
-                    return;
-                }
-
-                let chunk_rows: Vec<Vec<serde_json::Value>> = chunk_body
-                    .get("data_array")
-                    .and_then(|d| d.as_array())
-                    .map(|data| {
-                        data.iter()
-                            .map(|row| row.as_array().cloned().unwrap_or_default())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                if !chunk_rows.is_empty() {
+                if !rows.is_empty() {
                     let mut builder = ArrowResultBuilder::new(&columns);
-                    for row in &chunk_rows {
+                    for row in &rows {
                         databricks_row_to_arrow(row, &columns, &mut builder);
                     }
                     match builder.finish_to_ipc() {
@@ -963,7 +897,7 @@ impl DatasourceProvider for DatabricksProvider {
                                 return;
                             }
                             chunk_index += 1;
-                            total_rows_returned += chunk_rows.len() as u64;
+                            total_rows_returned += rows.len() as u64;
                         }
                         Err(e) => {
                             let _ = tx
@@ -976,9 +910,23 @@ impl DatasourceProvider for DatabricksProvider {
                     }
                 }
 
-                next_chunk = chunk_body
-                    .get("next_chunk_index")
-                    .and_then(|idx| idx.as_u64());
+                let Some(ci) = next_chunk else { break };
+                let chunk_url =
+                    format!("{api_base}/api/2.0/sql/statements/{statement_id}/result/chunks/{ci}");
+                pending = match fetch_chunk(&client, &chunk_url, &token, ci).await {
+                    Ok(chunk) => {
+                        next_chunk = next_chunk_index(&chunk);
+                        chunk_rows(&chunk, ci)
+                    }
+                    Err(e) => Err(e),
+                };
+            }
+
+            if let Err(e) = check_row_total(&result_body, total_rows_returned) {
+                let _ = tx
+                    .send(Err(kyomi_connect_protocol::Error::Internal(e)))
+                    .await;
+                return;
             }
 
             let execution_time_ms = start.elapsed().as_millis() as i64;

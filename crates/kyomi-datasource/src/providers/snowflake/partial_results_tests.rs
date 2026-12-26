@@ -40,7 +40,10 @@ fn statement(row_counts: &[u64], data: serde_json::Value) -> serde_json::Value {
     body
 }
 
-async fn server(statement_body: serde_json::Value, partition: Option<ResponseTemplate>) -> MockServer {
+async fn server(
+    statement_body: serde_json::Value,
+    partition: Option<ResponseTemplate>,
+) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(STATEMENTS))
@@ -104,7 +107,10 @@ async fn streamed(server: &MockServer) -> (u64, bool) {
             Err(_) => failed = true,
         }
     }
-    assert!(completed != failed, "a stream ends in exactly one of the two");
+    assert!(
+        completed != failed,
+        "a stream ends in exactly one of the two"
+    );
     (rows, failed)
 }
 
@@ -121,7 +127,14 @@ async fn assert_query_fails(server: &MockServer) {
 
 async fn assert_both_partitions(response: ResponseTemplate) {
     let server = server(two_partitions(), Some(response)).await;
-    assert_eq!(buffered(&server, None).await.record_batch.unwrap().num_rows(), 2);
+    assert_eq!(
+        buffered(&server, None)
+            .await
+            .record_batch
+            .unwrap()
+            .num_rows(),
+        2
+    );
     assert_eq!(streamed(&server).await, (2, false));
 }
 
