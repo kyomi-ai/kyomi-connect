@@ -598,6 +598,19 @@ fn bit_width(info: &MySqlTypeInfo) -> Option<u32> {
     width.split_once(')')?.0.parse().ok()
 }
 
+/// MySQL's collation id for binary data.
+const BINARY_COLLATION: u16 = 63;
+
+/// The collation id of a column. MySQL also flags text in a `_bin` collation as
+/// binary, so sqlx's type name cannot tell the two apart.
+///
+/// Read from the type's `Debug` form, as [`bit_width`] is.
+fn collation_id(info: &MySqlTypeInfo) -> Option<u16> {
+    let debug = format!("{info:?}");
+    let (_, id) = debug.split_once("collation: Collation(")?;
+    id.split_once(')')?.0.parse().ok()
+}
+
 /// Binary data that is text (as `information_schema` sends names) is shown as
 /// that text, anything else as `0x` hex.
 fn binary_text(bytes: Vec<u8>) -> String {
@@ -707,7 +720,12 @@ fn append_value(
                 "GEOMETRY" => hex_text(&row.try_get_unchecked::<Vec<u8>, _>(idx).ok()?),
                 "JSON" => row.try_get_unchecked::<String, _>(idx).ok()?,
                 "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" => {
-                    binary_text(row.try_get_unchecked::<Vec<u8>, _>(idx).ok()?)
+                    let bytes = row.try_get_unchecked::<Vec<u8>, _>(idx).ok()?;
+                    if collation_id(row.columns()[idx].type_info())? == BINARY_COLLATION {
+                        binary_text(bytes)
+                    } else {
+                        String::from_utf8(bytes).ok()?
+                    }
                 }
                 "CHAR" | "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM"
                 | "SET" => row
@@ -825,6 +843,14 @@ mod tests {
         let one_wide = <bool as sqlx_core::types::Type<sqlx_mysql::MySql>>::type_info();
         assert_eq!(bit_width(&one_wide), Some(1));
         assert_eq!(bit_width(&MySqlTypeInfo::__enum()), None);
+    }
+
+    /// `collation_id` reads sqlx's `Debug` text, as `bit_width` does.
+    #[test]
+    fn collation_id_reads_the_collation_sqlx_holds() {
+        let binary = <bool as sqlx_core::types::Type<sqlx_mysql::MySql>>::type_info();
+        assert_eq!(collation_id(&binary), Some(BINARY_COLLATION));
+        assert!(collation_id(&MySqlTypeInfo::__enum()).is_some_and(|id| id != BINARY_COLLATION));
     }
 }
 

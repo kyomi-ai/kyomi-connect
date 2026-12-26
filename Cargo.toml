@@ -15,8 +15,8 @@ tower-http = { version = "0.6", features = ["cors", "limit", "normalize-path", "
 # Database drivers (optional, feature-gated)
 sqlx-core = { version = "=0.9.1", features = ["_rt-tokio", "_tls-rustls-aws-lc-rs", "uuid", "chrono", "json", "rust_decimal"] }
 sqlx-postgres = { version = "=0.9.1", features = ["uuid", "chrono", "json", "rust_decimal"] }
-# Upgrading sqlx-mysql: run the live MySQL BIT test (value_types_mysql), since
-# the BIT width is read from the Debug text of its type.
+# Upgrading sqlx-mysql: run the live MySQL value tests (value_types_mysql), since
+# BIT width and column collation are read from sqlx's Debug form.
 sqlx-mysql = { version = "=0.9.1", features = ["rsa", "uuid", "chrono", "json", "rust_decimal"] }
 tiberius = { version = "0.13", default-features = false, features = ["tds73", "chrono", "rustls"] }
 tokio-util = { version = "0.7", features = ["compat"] }

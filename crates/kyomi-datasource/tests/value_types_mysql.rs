@@ -109,6 +109,10 @@ async fn every_column_type_shows_its_value() {
         ("enum", "ENUM('red','green')", "'green'", "green"),
         ("set", "SET('a','b','c')", "'a,c'", "a,c"),
         ("varbinary_text", "VARBINARY(10)", "'plain'", "plain"),
+        // MySQL flags text in a `_bin` collation as binary; it is still text.
+        ("varchar_bin", "VARCHAR(10) COLLATE utf8mb4_bin", "CONCAT('a', CHAR(1 USING utf8mb4), 'b')", "a\u{1}b"),
+        ("char_bin", "CHAR(4) COLLATE utf8mb4_bin", "CONCAT('a', CHAR(27 USING utf8mb4))", "a\u{1b}"),
+        ("text_bin", "TEXT COLLATE utf8mb4_bin", "CONCAT('a', CHAR(0 USING utf8mb4), 'b')", "a\0b"),
         // Blank or wrong before this change.
         ("json", "JSON", "'{\"a\": [1, 2]}'", "{\"a\": [1, 2]}"),
         ("decimal65", "DECIMAL(65,30)", "'12345678901234567890123456789012.5'", "1.2345678901234567e31"),
