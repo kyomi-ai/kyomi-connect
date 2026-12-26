@@ -590,7 +590,8 @@ fn column_type(info: &MySqlTypeInfo) -> SimpleType {
 /// The `M` of `BIT(M)`.
 ///
 /// sqlx has no accessor for it: it is read from the type's `Debug` form, which
-/// the pinned sqlx version fixes and the `BIT` tests check.
+/// the pinned sqlx version fixes and the `BIT` tests check. An unreadable
+/// width fails the query (see [`append_value`]).
 fn bit_width(info: &MySqlTypeInfo) -> Option<u32> {
     let debug = format!("{info:?}");
     let (_, width) = debug.split_once("max_size: Some(")?;
@@ -646,6 +647,11 @@ fn append_value(
     type_name: &str,
     builder: &mut crate::arrow_builder::ArrowResultBuilder,
 ) -> Option<()> {
+    // A BIT of unknown width could be a boolean or a number: fail rather than
+    // show one as the other.
+    if type_name == "BIT" {
+        bit_width(row.columns()[idx].type_info())?;
+    }
     match col_type {
         SimpleType::Boolean => builder.append_bool(idx, row.try_get::<bool, _>(idx).ok()?),
         SimpleType::Number => match type_name {
@@ -811,6 +817,14 @@ mod tests {
             .and_then(|caps| caps.get(1))
             .and_then(|m| m.as_str().parse::<u32>().ok());
         assert_eq!(line, None);
+    }
+
+    /// `bit_width` reads sqlx's `Debug` text: this fails if an upgrade changes it.
+    #[test]
+    fn bit_width_reads_the_width_sqlx_holds() {
+        let one_wide = <bool as sqlx_core::types::Type<sqlx_mysql::MySql>>::type_info();
+        assert_eq!(bit_width(&one_wide), Some(1));
+        assert_eq!(bit_width(&MySqlTypeInfo::__enum()), None);
     }
 }
 
