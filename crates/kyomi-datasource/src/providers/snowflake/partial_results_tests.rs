@@ -152,16 +152,6 @@ async fn gzipped_partition_is_read() {
 }
 
 #[tokio::test]
-async fn partitions_are_read_only_up_to_the_limit() {
-    // Partition 1 has no mock: asking for it would fail the query.
-    let server = server(two_partitions(), None).await;
-    let result = buffered(&server, Some(1)).await;
-    assert_eq!(result.status, QueryStatus::Success);
-    assert_eq!(result.record_batch.unwrap().num_rows(), 1);
-    assert!(result.has_more);
-}
-
-#[tokio::test]
 async fn gzipped_partition_cut_short_fails() {
     let mut body = gzipped(&second_partition());
     body.truncate(body.len() - 6);
@@ -222,17 +212,6 @@ async fn failed_statement_found_while_polling_fails() {
     assert_query_fails(&server).await;
 }
 
-/// A limit stops further partitions being read; it does not trim what the
-/// first response carried.
-#[tokio::test]
-async fn a_limit_does_not_trim_the_first_partition() {
-    let data = json!([["1"], ["2"], ["3"]]);
-    let server = server(statement(&[3, 1], data), None).await;
-    let result = buffered(&server, Some(1)).await;
-    assert_eq!(result.record_batch.unwrap().num_rows(), 3);
-    assert!(!result.has_more);
-}
-
 #[tokio::test]
 async fn listing_a_failed_query_is_an_error() {
     let server = MockServer::start().await;
@@ -259,10 +238,15 @@ async fn still_running_without_a_handle_to_poll_fails() {
     assert_query_fails(&server).await;
 }
 
+/// The statement carries the query's own `LIMIT`, so it holds only the rows
+/// asked for: all of them are read, whatever the `limit` argument says.
 #[tokio::test]
-async fn rows_past_the_limit_from_a_later_partition_are_dropped() {
+async fn a_query_with_its_own_limit_returns_every_partition() {
     let partition = ResponseTemplate::new(200).set_body_json(json!({"data": [["2"], ["3"]]}));
     let server = server(statement(&[1, 2], json!([["1"]])), Some(partition)).await;
-    let result = buffered(&server, Some(2)).await;
-    assert_eq!(result.record_batch.unwrap().num_rows(), 2);
+    let result = provider(&server)
+        .execute_query("SELECT n FROM t LIMIT 50000", Some(1), None, false, None)
+        .await
+        .unwrap();
+    assert_eq!(result.record_batch.unwrap().num_rows(), 3);
 }

@@ -353,23 +353,16 @@ impl SnowflakeProvider {
         Ok(response_body)
     }
 
-    /// The rows of a finished statement, partition by partition. No further
-    /// partition is read once `limit` is reached, and rows past it from a
-    /// later partition are dropped; the first partition is returned whole.
+    /// Every row of a finished statement, partition by partition. A limit that
+    /// applies is already in the statement's SQL, so there is none here.
     async fn read_rows(
         &self,
         statement: &Value,
         columns: &[ColumnInfo],
-        limit: Option<u32>,
     ) -> Result<Vec<Vec<Value>>, String> {
-        let wanted = limit.map_or(usize::MAX, |limit| limit as usize);
         let mut rows = partition_rows(statement, statement, 0, columns.len())?;
-        let first_partition = rows.len();
 
         for index in 1..partition_count(statement) {
-            if rows.len() >= wanted {
-                break;
-            }
             let handle = statement
                 .get("statementHandle")
                 .and_then(|h| h.as_str())
@@ -380,7 +373,6 @@ impl SnowflakeProvider {
             rows.extend(partition_rows(statement, &body, index, columns.len())?);
         }
 
-        rows.truncate(wanted.max(first_partition));
         Ok(rows)
     }
 
@@ -673,8 +665,8 @@ impl DatasourceProvider for SnowflakeProvider {
             })
             .unwrap_or_default();
 
-        // Every partition's rows, up to the limit asked for.
-        let rows = match self.read_rows(&result, &columns, limit).await {
+        // Every partition's rows.
+        let rows = match self.read_rows(&result, &columns).await {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::error!(error = %e, "Snowflake result fetch failed");
