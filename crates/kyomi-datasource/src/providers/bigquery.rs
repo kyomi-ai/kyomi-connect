@@ -965,6 +965,38 @@ impl DatasourceProvider for BigQueryProvider {
             Err(e) => return Ok(QueryResult::error(e)),
         };
 
+        // Extract total rows from the query response (available at zero cost
+        // from the BigQuery API — only conditionally populated based on caller).
+        let total_rows = if include_total {
+            result.get("totalRows").and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .or_else(|| v.as_i64())
+            })
+        } else {
+            None
+        };
+
+        // Extract bytes processed from job statistics
+        let bytes_processed = result
+            .get("statistics")
+            .and_then(|s| s.get("query"))
+            .and_then(|q| q.get("totalBytesProcessed"))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .or_else(|| v.as_i64())
+            })
+            .or_else(|| {
+                // Also check top-level totalBytesProcessed
+                result.get("totalBytesProcessed").and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .or_else(|| v.as_i64())
+                })
+            });
+
+        let effective_limit = limit.unwrap_or(1000);
         let row_count = record_batch.as_ref().map_or(0, |b| b.num_rows());
         let has_more = row_count == effective_limit as usize;
         let execution_time_ms = start.elapsed().as_millis() as i64;
@@ -1210,7 +1242,7 @@ impl DatasourceProvider for BigQueryProvider {
             let mut request = ResultsPageRequest {
                 url: format!("{api_base}/projects/{billing_project}/queries/{job_id}"),
                 location: location.clone(),
-                max_results: page_size,
+                max_results: u64::from(page_size),
                 start: PageStart::Index(0),
             };
 
