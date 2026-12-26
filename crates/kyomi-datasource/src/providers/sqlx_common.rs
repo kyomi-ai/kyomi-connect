@@ -144,6 +144,22 @@ pub(crate) fn make_arrow_stream_channel() -> (
     crate::stream::make_arrow_stream_channel()
 }
 
+/// The message for a query the database driver could not run.
+///
+/// sqlx cannot describe a PostgreSQL multirange (`typtype` `m`, code 109) and
+/// fails the whole query without naming the column, so say what to do instead.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+pub(crate) fn query_error_message(error: &sqlx::Error) -> String {
+    let message = error.to_string();
+    if message.contains("\"typtype\"") && message.contains("unknown type code 109") {
+        "the query returns a multirange value that Kyomi cannot show; \
+         cast the column to text or leave it out of the query"
+            .to_string()
+    } else {
+        message
+    }
+}
+
 /// Drive a sqlx row stream through the Arrow Schema -> Batch* -> Complete
 /// event protocol.
 ///
@@ -192,7 +208,10 @@ pub(crate) async fn drive_sqlx_stream_arrow<R, S, FC, FR>(
             Ok(Some(Ok(row))) => Some(row),
             Ok(Some(Err(e))) => {
                 let _ = tx
-                    .send(Err(Error::Internal(format!("Query error: {e}"))))
+                    .send(Err(Error::Internal(format!(
+                        "Query error: {}",
+                        query_error_message(&e)
+                    ))))
                     .await;
                 return;
             }

@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "kyomi-datasource"
-version = "1.7.7"
+version = "1.7.8"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -2863,6 +2863,7 @@ dependencies = [
  "async-trait",
  "base64",
  "chrono",
+ "chrono-tz",
  "clickhouse",
  "datafusion",
  "flate2",

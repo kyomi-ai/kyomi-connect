@@ -8,8 +8,9 @@
 use std::sync::LazyLock;
 use std::time::Instant;
 
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use regex::Regex;
-use tiberius::{ColumnType, Row};
+use tiberius::{ColumnData, ColumnType, FromSql, Row};
 use tokio::net::TcpStream;
 use tokio_util::compat::Compat;
 
@@ -175,23 +176,13 @@ pub(crate) fn map_column_type(ct: ColumnType) -> SimpleType {
     }
 }
 
-/// Simple hex encoding for binary data.
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(2 + bytes.len() * 2);
-    s.push_str("0x");
-    for b in bytes {
-        s.push_str(&format!("{b:02X}"));
-    }
-    s
-}
-
 // ---------------------------------------------------------------------------
 // Arrow conversion
 // ---------------------------------------------------------------------------
 
 /// Append one column value from a tiberius row directly into an Arrow builder.
 ///
-/// Unlike [`tds_row_to_arrow`], this function accepts separate indices:
+/// This function accepts separate indices:
 /// - `col_idx`: the 0-based index into `filtered_columns` (and into the
 ///   [`crate::arrow_builder::ArrowResultBuilder`] column slot).
 /// - `row_idx`: the 0-based index into the tiberius [`Row`] (which may differ
@@ -201,6 +192,11 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// in a `ROW_NUMBER` subquery: `filtered_columns` omits `_row_num` but the
 /// tiberius row retains it, so every column at or after the `_row_num` position
 /// has `row_idx = col_idx + 1`.
+///
+/// The value is read from what the server actually sent ([`ColumnData`]), not
+/// from the column's declared type, because a `sql_variant` column carries a
+/// different type in every row. Only a SQL `NULL` is appended as null; a value
+/// that cannot be read rejects the column.
 fn tds_row_to_arrow_at(
     row: &Row,
     col_idx: usize,
@@ -208,84 +204,133 @@ fn tds_row_to_arrow_at(
     col_type: SimpleType,
     builder: &mut crate::arrow_builder::ArrowResultBuilder,
 ) {
-    match col_type {
-        SimpleType::Boolean => match row.try_get::<bool, _>(row_idx) {
-            Ok(Some(v)) => builder.append_bool(col_idx, v),
-            _ => builder.append_null(col_idx),
+    let Some((column, data)) = row.cells().nth(row_idx) else {
+        builder.reject(col_idx, "missing");
+        return;
+    };
+    let appended = match col_type {
+        // Text columns, including `sql_variant`, show every value as text.
+        SimpleType::String | SimpleType::Unknown => tds_text(data).map(|text| match text {
+            Some(text) => builder.append_string(col_idx, &text),
+            None => builder.append_null(col_idx),
+        }),
+        _ => append_typed(data, col_idx, builder),
+    };
+    if appended.is_err() {
+        builder.reject(col_idx, &format!("{:?}", column.column_type()));
+    }
+}
+
+/// Append a value into a column whose Arrow type follows from its SQL type.
+fn append_typed(
+    data: &ColumnData<'static>,
+    col_idx: usize,
+    builder: &mut crate::arrow_builder::ArrowResultBuilder,
+) -> tiberius::Result<()> {
+    match data {
+        ColumnData::Bit(Some(v)) => builder.append_bool(col_idx, *v),
+        ColumnData::U8(Some(v)) => builder.append_i64(col_idx, i64::from(*v)),
+        ColumnData::I16(Some(v)) => builder.append_i64(col_idx, i64::from(*v)),
+        ColumnData::I32(Some(v)) => builder.append_i64(col_idx, i64::from(*v)),
+        ColumnData::I64(Some(v)) => builder.append_i64(col_idx, *v),
+        ColumnData::F32(Some(v)) => builder.append_f64(col_idx, f64::from(*v)),
+        ColumnData::F64(Some(v)) => builder.append_f64(col_idx, *v),
+        ColumnData::Numeric(Some(v)) => match numeric_text(*v).parse::<f64>() {
+            Ok(f) => builder.append_f64(col_idx, f),
+            Err(e) => return Err(tiberius::error::Error::Conversion(e.to_string().into())),
         },
-        SimpleType::Number => {
-            if let Ok(Some(v)) = row.try_get::<i64, _>(row_idx) {
-                builder.append_i64(col_idx, v);
-            } else if let Ok(Some(v)) = row.try_get::<f64, _>(row_idx) {
-                builder.append_f64(col_idx, v);
-            } else if let Ok(Some(v)) = row.try_get::<i32, _>(row_idx) {
-                builder.append_i64(col_idx, v as i64);
-            } else if let Ok(Some(v)) = row.try_get::<i16, _>(row_idx) {
-                builder.append_i64(col_idx, v as i64);
-            } else if let Ok(Some(v)) = row.try_get::<u8, _>(row_idx) {
-                builder.append_i64(col_idx, v as i64);
-            } else if let Ok(Some(v)) = row.try_get::<f32, _>(row_idx) {
-                builder.append_f64(col_idx, v as f64);
-            } else if let Ok(Some(v)) = row.try_get::<tiberius::numeric::Numeric, _>(row_idx) {
-                let s = format!("{v}");
-                if let Ok(f) = s.parse::<f64>() {
-                    builder.append_f64(col_idx, f);
-                } else {
-                    builder.append_null(col_idx);
-                }
-            } else {
-                builder.append_null(col_idx);
-            }
+        ColumnData::Date(Some(_)) => match NaiveDate::from_sql(data)? {
+            Some(v) => builder.append_naive_date(col_idx, v),
+            None => builder.append_null(col_idx),
+        },
+        ColumnData::Time(Some(_)) => match NaiveTime::from_sql(data)? {
+            Some(v) => builder.append_naive_time(col_idx, v),
+            None => builder.append_null(col_idx),
+        },
+        ColumnData::DateTime(Some(_))
+        | ColumnData::SmallDateTime(Some(_))
+        | ColumnData::DateTime2(Some(_)) => match NaiveDateTime::from_sql(data)? {
+            Some(v) => builder.append_naive_datetime(col_idx, v),
+            None => builder.append_null(col_idx),
+        },
+        // Read with its offset: tiberius's conversion straight to UTC
+        // subtracts the offset a second time.
+        ColumnData::DateTimeOffset(Some(_)) => match DateTime::<FixedOffset>::from_sql(data)? {
+            Some(v) => builder.append_datetime_utc(col_idx, v.with_timezone(&Utc)),
+            None => builder.append_null(col_idx),
+        },
+        ColumnData::U8(None)
+        | ColumnData::I16(None)
+        | ColumnData::I32(None)
+        | ColumnData::I64(None)
+        | ColumnData::F32(None)
+        | ColumnData::F64(None)
+        | ColumnData::Bit(None)
+        | ColumnData::String(None)
+        | ColumnData::Guid(None)
+        | ColumnData::Binary(None)
+        | ColumnData::Numeric(None)
+        | ColumnData::Xml(None)
+        | ColumnData::DateTime(None)
+        | ColumnData::SmallDateTime(None)
+        | ColumnData::Time(None)
+        | ColumnData::Date(None)
+        | ColumnData::DateTime2(None)
+        | ColumnData::DateTimeOffset(None) => builder.append_null(col_idx),
+        ColumnData::String(Some(_))
+        | ColumnData::Guid(Some(_))
+        | ColumnData::Binary(Some(_))
+        | ColumnData::Xml(Some(_)) => {
+            return Err(tiberius::error::Error::Conversion(
+                "text value in a non-text column".into(),
+            ));
         }
-        SimpleType::String => {
-            if let Ok(Some(v)) = row.try_get::<&str, _>(row_idx) {
-                builder.append_string(col_idx, v);
-            } else if let Ok(Some(v)) = row.try_get::<tiberius::Uuid, _>(row_idx) {
-                builder.append_string(col_idx, &v.to_string());
-            } else if let Ok(Some(v)) = row.try_get::<&[u8], _>(row_idx) {
-                builder.append_string(col_idx, &hex_encode(v));
-            } else {
-                builder.append_null(col_idx);
-            }
+    }
+    Ok(())
+}
+
+/// The text of a value in a text column; `None` is SQL `NULL`.
+fn tds_text(data: &ColumnData<'static>) -> tiberius::Result<Option<String>> {
+    Ok(match data {
+        ColumnData::String(v) => v.as_ref().map(|v| v.to_string()),
+        ColumnData::Xml(v) => v
+            .as_ref()
+            .map(|v| AsRef::<str>::as_ref(v.as_ref()).to_string()),
+        ColumnData::Guid(v) => v.map(|v| v.to_string()),
+        ColumnData::Binary(v) => v.as_ref().map(|v| super::hex_literal(v)),
+        ColumnData::Bit(v) => v.map(|v| u8::from(v).to_string()),
+        ColumnData::U8(v) => v.map(|v| v.to_string()),
+        ColumnData::I16(v) => v.map(|v| v.to_string()),
+        ColumnData::I32(v) => v.map(|v| v.to_string()),
+        ColumnData::I64(v) => v.map(|v| v.to_string()),
+        ColumnData::F32(v) => v.map(|v| v.to_string()),
+        ColumnData::F64(v) => v.map(|v| v.to_string()),
+        ColumnData::Numeric(v) => v.map(numeric_text),
+        ColumnData::Date(_) => NaiveDate::from_sql(data)?.map(|v| v.to_string()),
+        ColumnData::Time(_) => NaiveTime::from_sql(data)?.map(|v| v.to_string()),
+        ColumnData::DateTime(_) | ColumnData::SmallDateTime(_) | ColumnData::DateTime2(_) => {
+            NaiveDateTime::from_sql(data)?.map(|v| v.to_string())
         }
-        SimpleType::Date => {
-            if let Ok(Some(v)) = row.try_get::<chrono::NaiveDate, _>(row_idx) {
-                builder.append_naive_date(col_idx, v);
-            } else {
-                builder.append_null(col_idx);
-            }
+        ColumnData::DateTimeOffset(_) => {
+            DateTime::<FixedOffset>::from_sql(data)?.map(|v| v.to_string())
         }
-        SimpleType::Time => {
-            if let Ok(Some(v)) = row.try_get::<chrono::NaiveTime, _>(row_idx) {
-                builder.append_naive_time(col_idx, v);
-            } else {
-                builder.append_null(col_idx);
-            }
-        }
-        SimpleType::Timestamp => {
-            if let Ok(Some(v)) = row.try_get::<chrono::NaiveDateTime, _>(row_idx) {
-                builder.append_naive_datetime(col_idx, v);
-            } else {
-                builder.append_null(col_idx);
-            }
-        }
-        SimpleType::TimestampTz => {
-            if let Ok(Some(v)) = row.try_get::<chrono::DateTime<chrono::Utc>, _>(row_idx) {
-                builder.append_datetime_utc(col_idx, v);
-            } else if let Ok(Some(v)) = row.try_get::<chrono::NaiveDateTime, _>(row_idx) {
-                // Don't silently assert UTC — store as string like the JSON path
-                builder.append_string(col_idx, &v.format("%Y-%m-%dT%H:%M:%S").to_string());
-            } else {
-                builder.append_null(col_idx);
-            }
-        }
-        SimpleType::Unknown => {
-            if let Ok(Some(v)) = row.try_get::<&str, _>(row_idx) {
-                builder.append_string(col_idx, v);
-            } else {
-                builder.append_null(col_idx);
-            }
-        }
+    })
+}
+
+/// Exact decimal text of a `decimal` / `numeric` value, at its own scale.
+fn numeric_text(value: tiberius::numeric::Numeric) -> String {
+    let scale = usize::from(value.scale());
+    let sign = if value.value() < 0 { "-" } else { "" };
+    let digits = format!(
+        "{:0>width$}",
+        value.value().unsigned_abs(),
+        width = scale + 1
+    );
+    let (whole, fraction) = digits.split_at(digits.len() - scale);
+    if fraction.is_empty() {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{fraction}")
     }
 }
 
@@ -997,23 +1042,6 @@ mod tests {
     #[test]
     fn map_column_type_null() {
         assert_eq!(map_column_type(ColumnType::Null), SimpleType::Unknown);
-    }
-
-    // --- hex_encode ---
-
-    #[test]
-    fn hex_encode_empty() {
-        assert_eq!(hex_encode(&[]), "0x");
-    }
-
-    #[test]
-    fn hex_encode_bytes() {
-        assert_eq!(hex_encode(&[0xDE, 0xAD, 0xBE, 0xEF]), "0xDEADBEEF");
-    }
-
-    #[test]
-    fn hex_encode_zeros() {
-        assert_eq!(hex_encode(&[0x00, 0x00]), "0x0000");
     }
 
     // --- column_type_to_type_name ---

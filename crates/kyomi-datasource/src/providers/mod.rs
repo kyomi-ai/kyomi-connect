@@ -23,10 +23,24 @@ pub(crate) mod sqlx_common;
 #[cfg(any(feature = "sqlserver", feature = "synapse"))]
 pub(crate) mod tsql_common;
 
+/// Binary data as `0x` hex.
+#[cfg(any(
+    feature = "mysql",
+    feature = "sqlserver",
+    feature = "synapse",
+    feature = "flaredb"
+))]
+pub(crate) fn hex_literal(bytes: &[u8]) -> String {
+    format!("0x{}", hex::encode_upper(bytes))
+}
+
 #[cfg(feature = "redshift")]
 pub(crate) mod aws_sigv4;
 
 // Provider modules
+#[cfg(feature = "postgres")]
+pub(crate) mod pg_values;
+
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
@@ -65,3 +79,20 @@ pub mod flaredb;
 
 #[cfg(feature = "datafusion-providers")]
 pub mod clickhouse_datafusion;
+
+#[cfg(all(
+    test,
+    any(
+        feature = "mysql",
+        feature = "sqlserver",
+        feature = "synapse",
+        feature = "flaredb"
+    )
+))]
+mod tests {
+    #[test]
+    fn hex_literal_writes_every_byte() {
+        assert_eq!(super::hex_literal(&[]), "0x");
+        assert_eq!(super::hex_literal(&[0x00, 0xBE, 0xEF]), "0x00BEEF");
+    }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "kyomi-datasource"
-version = "1.7.7"
+version = "1.7.8"
 edition = "2024"
 description = "Database provider implementations for Kyomi Connect"
 license = "Apache-2.0"
@@ -14,7 +14,7 @@ all = ["postgres", "mysql", "redshift", "clickhouse", "snowflake",
 postgres = ["dep:sqlx-core", "dep:sqlx-postgres"]
 mysql = ["dep:sqlx-core", "dep:sqlx-mysql"]
 redshift = ["postgres"]
-clickhouse = []
+clickhouse = ["dep:chrono-tz"]
 snowflake = ["dep:flate2", "dep:jsonwebtoken", "dep:rsa"]
 databricks = []
 sqlserver = ["dep:tiberius", "dep:tokio-util"]
@@ -32,6 +32,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = { workspace = true, optional = true }
 reqwest = { workspace = true }
 # Snowflake sends later result partitions gzip-compressed. Decompressed in the
 # driver: reqwest's "gzip" feature would reach every client in a build.

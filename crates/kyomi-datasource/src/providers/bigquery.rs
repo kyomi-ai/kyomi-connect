@@ -56,7 +56,6 @@ use super::google_adc::{
 use super::google_token::TokenSource;
 use crate::factory::UserContext;
 use crate::provider::{ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus};
-use crate::type_mapping::map_bigquery_type;
 use kyomi_connect_protocol::Error;
 
 /// Where `UserContext.oauth_data` carries the Google OAuth client id that
@@ -919,28 +918,8 @@ impl DatasourceProvider for BigQueryProvider {
         };
 
         // Extract column metadata from schema.fields
-        let columns: Vec<ColumnInfo> = result
-            .get("schema")
-            .and_then(|s| s.get("fields"))
-            .and_then(|f| f.as_array())
-            .map(|fields| {
-                fields
-                    .iter()
-                    .map(|field| {
-                        let name = field
-                            .get("name")
-                            .and_then(|n| n.as_str())
-                            .unwrap_or("?")
-                            .to_string();
-                        let type_name = field.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                        ColumnInfo {
-                            name,
-                            col_type: map_bigquery_type(type_name),
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let fields = schema_fields(&result);
+        let columns: Vec<ColumnInfo> = fields.iter().map(bigquery_column).collect();
 
         // Build Arrow RecordBatch (the sole data path — JSON rows are not populated).
         // We iterate result["rows"] directly so bigquery_row_to_arrow can access
@@ -955,7 +934,7 @@ impl DatasourceProvider for BigQueryProvider {
             && let Some(raw_rows) = result.get("rows").and_then(|r| r.as_array())
         {
             for bq_row in raw_rows {
-                bigquery_row_to_arrow(bq_row, &columns, builder);
+                bigquery_row_to_arrow(bq_row, &columns, fields, builder);
             }
         }
 
@@ -1261,29 +1240,9 @@ impl DatasourceProvider for BigQueryProvider {
                 }
 
                 // Extract/validate schema from this page.
-                let page_columns: Vec<crate::provider::ColumnInfo> = page
-                    .get("schema")
-                    .and_then(|s| s.get("fields"))
-                    .and_then(|f| f.as_array())
-                    .map(|fields| {
-                        fields
-                            .iter()
-                            .map(|field| {
-                                let name = field
-                                    .get("name")
-                                    .and_then(|n| n.as_str())
-                                    .unwrap_or("?")
-                                    .to_string();
-                                let type_name =
-                                    field.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                                crate::provider::ColumnInfo {
-                                    name,
-                                    col_type: crate::type_mapping::map_bigquery_type(type_name),
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let fields = schema_fields(&page);
+                let page_columns: Vec<crate::provider::ColumnInfo> =
+                    fields.iter().map(bigquery_column).collect();
 
                 let raw_rows = page
                     .get("rows")
@@ -1335,7 +1294,7 @@ impl DatasourceProvider for BigQueryProvider {
                 if rows_in_page > 0 {
                     let mut builder = ArrowResultBuilder::new(&columns);
                     for bq_row in &raw_rows {
-                        bigquery_row_to_arrow(bq_row, &columns, &mut builder);
+                        bigquery_row_to_arrow(bq_row, &columns, fields, &mut builder);
                     }
                     match builder.finish_to_ipc() {
                         Ok(ipc_bytes) => {
@@ -1718,16 +1677,54 @@ fn service_account_exchange_error(error: GrantError) -> Error {
     }
 }
 
+/// The field descriptions of a response's `schema.fields`.
+fn schema_fields(response: &Value) -> &[Value] {
+    response
+        .get("schema")
+        .and_then(|s| s.get("fields"))
+        .and_then(|f| f.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+/// The column a schema field describes. An array column is shown as text,
+/// whatever its element type.
+fn bigquery_column(field: &Value) -> crate::provider::ColumnInfo {
+    let name = field.get("name").and_then(|n| n.as_str()).unwrap_or("?");
+    let type_name = field.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    crate::provider::ColumnInfo {
+        name: name.to_string(),
+        col_type: if is_repeated(field) {
+            crate::provider::SimpleType::String
+        } else {
+            crate::type_mapping::map_bigquery_type(type_name)
+        },
+    }
+}
+
+fn is_repeated(field: &Value) -> bool {
+    field.get("mode").and_then(|m| m.as_str()) == Some("REPEATED")
+}
+
+fn is_record(field: &Value) -> bool {
+    matches!(
+        field.get("type").and_then(|t| t.as_str()),
+        Some("RECORD" | "STRUCT")
+    )
+}
+
 /// Convert a BigQuery JSON row (from the `rows[].f[].v` structure) directly
 /// to Arrow column builders.
 ///
 /// Each `bq_row` is expected to be a JSON object with an `"f"` array whose
 /// elements have a `"v"` field containing the cell value. Uses [`SimpleType`]
 /// from `columns` to guide type-aware conversion via the shared
-/// [`crate::arrow_builder::json_value_to_arrow`].
+/// [`crate::arrow_builder::json_value_to_arrow`]. Arrays and records arrive in
+/// that same `f`/`v` wrapping, so `fields` is used to write them as plain JSON.
 pub(crate) fn bigquery_row_to_arrow(
     bq_row: &Value,
     columns: &[crate::provider::ColumnInfo],
+    fields: &[Value],
     builder: &mut crate::arrow_builder::ArrowResultBuilder,
 ) {
     let cells = bq_row.get("f").and_then(|f| f.as_array());
@@ -1738,9 +1735,73 @@ pub(crate) fn bigquery_row_to_arrow(
             .and_then(|cell| cell.get("v"))
             .unwrap_or(&Value::Null);
 
-        crate::arrow_builder::json_value_to_arrow(value, col.col_type, builder, idx);
+        match fields.get(idx) {
+            Some(field) if !value.is_null() && (is_repeated(field) || is_record(field)) => {
+                let plain = plain_json(value, field, is_repeated(field));
+                crate::arrow_builder::json_value_to_arrow(&plain, col.col_type, builder, idx);
+            }
+            _ => crate::arrow_builder::json_value_to_arrow(value, col.col_type, builder, idx),
+        }
     }
     builder.finish_row();
+}
+
+/// One value inside an array or record, unwrapped from BigQuery's `f`/`v` form.
+fn plain_json(value: &Value, field: &Value, repeated: bool) -> Value {
+    if value.is_null() {
+        return Value::Null;
+    }
+    if repeated {
+        return match value.as_array() {
+            Some(items) => items
+                .iter()
+                .map(|item| plain_json(item.get("v").unwrap_or(&Value::Null), field, false))
+                .collect(),
+            None => value.clone(),
+        };
+    }
+    if is_record(field) {
+        let names = field.get("fields").and_then(|f| f.as_array());
+        let cells = value.get("f").and_then(|f| f.as_array());
+        return match (names, cells) {
+            (Some(names), Some(cells)) => Value::Object(
+                names
+                    .iter()
+                    .zip(cells)
+                    .map(|(inner, cell)| {
+                        let name = inner.get("name").and_then(|n| n.as_str()).unwrap_or("?");
+                        let value = cell.get("v").unwrap_or(&Value::Null);
+                        (
+                            name.to_string(),
+                            plain_json(value, inner, is_repeated(inner)),
+                        )
+                    })
+                    .collect(),
+            ),
+            _ => value.clone(),
+        };
+    }
+    let Some(text) = value.as_str() else {
+        return value.clone();
+    };
+    let typed = match field.get("type").and_then(|t| t.as_str()) {
+        Some("INTEGER" | "INT64") => text.parse::<i64>().ok().map(Value::from),
+        Some("FLOAT" | "FLOAT64") => text
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number),
+        Some("BOOLEAN" | "BOOL") => text.parse::<bool>().ok().map(Value::Bool),
+        Some("TIMESTAMP") => text
+            .parse::<f64>()
+            .ok()
+            .and_then(|seconds| {
+                chrono::DateTime::from_timestamp_micros((seconds * 1_000_000.0).round() as i64)
+            })
+            .map(|t| Value::String(t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))),
+        _ => None,
+    };
+    typed.unwrap_or_else(|| value.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -2035,6 +2096,46 @@ mod tests {
         assert_eq!(bytes_processed, 0_i64);
     }
 
+    /// The `f`/`v` wrapping of arrays and records, as the `TableRow` reference
+    /// of the BigQuery REST API gives it.
+    #[test]
+    fn arrays_and_records_are_shown_as_plain_json() {
+        let response = serde_json::json!({"schema": {"fields": [
+            {"name": "tags", "type": "INTEGER", "mode": "REPEATED"},
+            {"name": "who", "type": "RECORD", "mode": "NULLABLE", "fields": [
+                {"name": "name", "type": "STRING"},
+                {"name": "at", "type": "TIMESTAMP"},
+                {"name": "flags", "type": "BOOLEAN", "mode": "REPEATED"},
+            ]},
+            {"name": "rows", "type": "RECORD", "mode": "REPEATED", "fields": [
+                {"name": "ratio", "type": "FLOAT"},
+            ]},
+            {"name": "none", "type": "STRING", "mode": "REPEATED"},
+        ]}});
+        let row = serde_json::json!({"f": [
+            {"v": [{"v": "1"}, {"v": "2"}]},
+            {"v": {"f": [{"v": "Ann"}, {"v": "1.7040672E9"}, {"v": [{"v": "true"}]}]}},
+            {"v": [{"v": {"f": [{"v": "0.5"}]}}, {"v": {"f": [{"v": null}]}}]},
+            {"v": []},
+        ]});
+        let fields = schema_fields(&response);
+        let columns: Vec<ColumnInfo> = fields.iter().map(bigquery_column).collect();
+        let mut builder = ArrowResultBuilder::new(&columns);
+
+        bigquery_row_to_arrow(&row, &columns, fields, &mut builder);
+
+        let batch = builder.finish().unwrap();
+        let cell =
+            |i: usize| arrow::util::display::array_value_to_string(batch.column(i), 0).unwrap();
+        assert_eq!(cell(0), "[1,2]");
+        assert_eq!(
+            cell(1),
+            r#"{"at":"2024-01-01T00:00:00Z","flags":[true],"name":"Ann"}"#
+        );
+        assert_eq!(cell(2), r#"[{"ratio":0.5},{"ratio":null}]"#);
+        assert_eq!(cell(3), "[]");
+    }
+
     // --- bigquery_row_to_arrow ---
 
     use crate::arrow_builder::ArrowResultBuilder;
@@ -2061,7 +2162,7 @@ mod tests {
         let columns = vec![make_col("ts", SimpleType::Timestamp)];
         let mut builder = ArrowResultBuilder::new(&columns);
         let row = bq_row(&[serde_json::json!("2026-01-15 14:30:00")]);
-        bigquery_row_to_arrow(&row, &columns, &mut builder);
+        bigquery_row_to_arrow(&row, &columns, &[], &mut builder);
         let batch = builder.finish().unwrap();
         assert!(
             !batch.column(0).is_null(0),
@@ -2086,7 +2187,7 @@ mod tests {
         let columns = vec![make_col("n", SimpleType::Number)];
         let mut builder = ArrowResultBuilder::new(&columns);
         let row = bq_row(&[serde_json::json!("42")]);
-        bigquery_row_to_arrow(&row, &columns, &mut builder);
+        bigquery_row_to_arrow(&row, &columns, &[], &mut builder);
         let batch = builder.finish().unwrap();
         assert!(
             !batch.column(0).is_null(0),
@@ -2105,7 +2206,7 @@ mod tests {
         let columns = vec![make_col("s", SimpleType::String)];
         let mut builder = ArrowResultBuilder::new(&columns);
         let row = bq_row(&[serde_json::Value::Null]);
-        bigquery_row_to_arrow(&row, &columns, &mut builder);
+        bigquery_row_to_arrow(&row, &columns, &[], &mut builder);
         let batch = builder.finish().unwrap();
         assert!(batch.column(0).is_null(0));
     }
@@ -2115,7 +2216,7 @@ mod tests {
         let columns = vec![make_col("s", SimpleType::String)];
         let mut builder = ArrowResultBuilder::new(&columns);
         let row = bq_row(&[serde_json::json!("hello")]);
-        bigquery_row_to_arrow(&row, &columns, &mut builder);
+        bigquery_row_to_arrow(&row, &columns, &[], &mut builder);
         let batch = builder.finish().unwrap();
         assert!(!batch.column(0).is_null(0));
         let arr = batch
@@ -2140,7 +2241,7 @@ mod tests {
             serde_json::json!("42"),
             serde_json::Value::Null,
         ]);
-        bigquery_row_to_arrow(&row, &columns, &mut builder);
+        bigquery_row_to_arrow(&row, &columns, &[], &mut builder);
         let batch = builder.finish().unwrap();
 
         assert!(!batch.column(0).is_null(0), "ts must not be null");
@@ -2160,7 +2261,7 @@ mod tests {
         let columns = vec![make_col("d", SimpleType::Date)];
         let mut builder = ArrowResultBuilder::new(&columns);
         let row = bq_row(&[serde_json::json!("2026-01-15")]);
-        bigquery_row_to_arrow(&row, &columns, &mut builder);
+        bigquery_row_to_arrow(&row, &columns, &[], &mut builder);
         let batch = builder.finish().unwrap();
         assert!(
             !batch.column(0).is_null(0),

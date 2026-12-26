@@ -17,6 +17,8 @@
 
 use std::time::Instant;
 
+mod flaredb_values;
+
 use arrow::compute::concat_batches;
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use futures_util::TryStreamExt;
@@ -303,6 +305,15 @@ impl DatasourceProvider for FlareDbProvider {
             return Ok(QueryResult::success_empty());
         }
 
+        let all_batches = match all_batches
+            .iter()
+            .map(flaredb_values::displayable)
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(batches) => batches,
+            Err(reason) => return Ok(QueryResult::error(reason)),
+        };
+
         // Build column metadata from the first batch's schema.
         let first_schema = all_batches[0].schema();
         let columns: Vec<ColumnInfo> = first_schema
@@ -458,6 +469,16 @@ impl DatasourceProvider for FlareDbProvider {
                                 .send(Err(kyomi_connect_protocol::Error::Internal(format!(
                                     "FlareDB stream error: {e}"
                                 ))))
+                                .await;
+                            return;
+                        }
+                    };
+
+                    let batch = match flaredb_values::displayable(&batch) {
+                        Ok(batch) => batch,
+                        Err(reason) => {
+                            let _ = tx
+                                .send(Err(kyomi_connect_protocol::Error::Internal(reason)))
                                 .await;
                             return;
                         }
