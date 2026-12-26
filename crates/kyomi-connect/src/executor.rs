@@ -1344,9 +1344,10 @@ mod tests {
             provider: Box::new(StopsEarly),
             db_type: "postgres".into(),
         };
-        let params: QueryParams =
-            serde_json::from_value(serde_json::json!({"sql": "SELECT 1", "include_total": false, "format": "arrow"}))
-                .unwrap();
+        let params: QueryParams = serde_json::from_value(
+            serde_json::json!({"sql": "SELECT 1", "include_total": false, "format": "arrow"}),
+        )
+        .unwrap();
         let responses = executor.execute_query_streaming_arrow("r", &params).await;
         assert!(matches!(
             responses.last().map(|r| &r.body),
