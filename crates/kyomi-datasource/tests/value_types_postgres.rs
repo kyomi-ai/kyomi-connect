@@ -239,8 +239,10 @@ async fn an_altered_composite_type_is_never_read_as_the_old_one() {
 async fn domains_between_composites_add_no_level() {
     let db = postgres().await;
     let db = db.as_ref();
-    execute(db, "DROP TYPE IF EXISTS vt_level1 CASCADE").await;
-    execute(db, "DROP DOMAIN IF EXISTS vt_domain1 CASCADE").await;
+    // Dropping the first type alone would leave the others, emptied.
+    for level in 1..=10 {
+        execute(db, &format!("DROP TYPE IF EXISTS vt_level{level} CASCADE")).await;
+    }
     execute(db, "CREATE TYPE vt_level1 AS (a int)").await;
     for level in 2..=10 {
         let below = level - 1;
