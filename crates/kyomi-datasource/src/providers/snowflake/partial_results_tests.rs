@@ -52,7 +52,7 @@ async fn server(
         .await;
     if let Some(partition) = partition {
         Mock::given(method("GET"))
-            .and(path(format!("{STATEMENTS}/st/result")))
+            .and(path(format!("{STATEMENTS}/st")))
             .and(query_param("partition", "1"))
             .respond_with(partition)
             .mount(&server)
@@ -217,6 +217,43 @@ async fn failed_statement_found_while_polling_fails() {
             ResponseTemplate::new(422)
                 .set_body_json(json!({"code": "000904", "message": "invalid identifier"})),
         )
+        .mount(&server)
+        .await;
+    assert_query_fails(&server).await;
+}
+
+/// A limit stops further partitions being read; it does not trim what the
+/// first response carried.
+#[tokio::test]
+async fn a_limit_does_not_trim_the_first_partition() {
+    let data = json!([["1"], ["2"], ["3"]]);
+    let server = server(statement(&[3, 1], data), None).await;
+    let result = buffered(&server, Some(1)).await;
+    assert_eq!(result.record_batch.unwrap().num_rows(), 3);
+    assert!(!result.has_more);
+}
+
+#[tokio::test]
+async fn listing_a_failed_query_is_an_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({"message": "denied"})))
+        .mount(&server)
+        .await;
+    let provider = provider(&server);
+    for listing in [
+        provider.list_databases().await,
+        provider.list_warehouses().await,
+    ] {
+        assert!(listing.error.is_some_and(|e| e.contains("denied")));
+    }
+}
+
+#[tokio::test]
+async fn still_running_without_a_handle_to_poll_fails() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({"code": "333334"})))
         .mount(&server)
         .await;
     assert_query_fails(&server).await;

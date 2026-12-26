@@ -189,3 +189,14 @@ async fn chunk_that_times_out_fails() {
     let result = query.await.unwrap().unwrap();
     assert_eq!(result.status, QueryStatus::Error);
 }
+
+#[tokio::test]
+async fn listing_a_failed_query_is_an_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"message": "denied"})))
+        .mount(&server)
+        .await;
+    let listing = provider(&server).list_catalogs().await;
+    assert!(listing.error.is_some_and(|e| e.contains("denied")));
+}

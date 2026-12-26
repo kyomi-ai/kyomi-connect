@@ -354,6 +354,7 @@ impl DatasourceProvider for SqlServerProvider {
                 None,
             )
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 let items =
@@ -383,6 +384,7 @@ impl DatasourceProvider for SqlServerProvider {
                 None,
             )
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 let items =

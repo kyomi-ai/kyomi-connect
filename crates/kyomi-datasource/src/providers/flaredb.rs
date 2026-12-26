@@ -613,7 +613,8 @@ impl DatasourceProvider for FlareDbProvider {
                 false,
                 None,
             )
-            .await;
+            .await
+            .and_then(crate::provider::QueryResult::into_success);
 
         match result {
             Ok(qr) => {

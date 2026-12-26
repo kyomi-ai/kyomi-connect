@@ -107,6 +107,21 @@ pub struct QueryResult {
 }
 
 impl QueryResult {
+    /// A failed query reports its error inside the result. This turns such a
+    /// result into an `Err`, for callers that only read the rows.
+    ///
+    /// # Errors
+    ///
+    /// The query's error, when its status is [`QueryStatus::Error`].
+    pub fn into_success(self) -> kyomi_connect_protocol::Result<Self> {
+        if self.status == QueryStatus::Error {
+            return Err(kyomi_connect_protocol::Error::Internal(
+                self.error.unwrap_or_else(|| "query failed".into()),
+            ));
+        }
+        Ok(self)
+    }
+
     /// Create a successful empty result (e.g., for DDL statements).
     #[must_use]
     pub fn success_empty() -> Self {

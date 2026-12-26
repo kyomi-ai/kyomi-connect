@@ -402,11 +402,10 @@ impl DatasourceProvider for DataFusionClickHouseProvider {
                 "SELECT name FROM system.databases WHERE name NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')",
             )
             .await
+            .and_then(Self::combine_batches)
         {
-            Ok(batches) => {
-                let items = Self::combine_batches(batches)
-                    .ok()
-                    .flatten()
+            Ok(combined) => {
+                let items = combined
                     .map(|b| Self::extract_string_column(&b, 0))
                     .unwrap_or_default();
 

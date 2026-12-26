@@ -55,3 +55,21 @@ async fn exception_in_the_response_body_fails() {
     }
     assert!(failed);
 }
+
+#[tokio::test]
+async fn listing_a_failed_query_is_an_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("denied"))
+        .mount(&server)
+        .await;
+    let url = reqwest::Url::parse(&server.uri()).unwrap();
+    let provider = ClickHouseProvider::new(
+        &json!({"host": url.host_str().unwrap(), "port": url.port().unwrap(), "database": "d"}),
+        &json!({"username": "u", "password": "p"}),
+    )
+    .await
+    .unwrap();
+    let listing = provider.list_databases().await;
+    assert!(listing.error.is_some_and(|e| e.contains("denied")));
+}

@@ -458,6 +458,7 @@ impl DatasourceProvider for PostgresProvider {
                 None,
             )
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 let items =
@@ -483,6 +484,7 @@ impl DatasourceProvider for PostgresProvider {
                 None,
             )
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 let items =
@@ -929,3 +931,6 @@ mod tests {
         assert_eq!(extract_character_position(msg), None);
     }
 }
+
+#[cfg(test)]
+mod partial_results_tests;

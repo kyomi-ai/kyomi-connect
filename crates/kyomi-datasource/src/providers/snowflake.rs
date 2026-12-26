@@ -353,8 +353,9 @@ impl SnowflakeProvider {
         Ok(response_body)
     }
 
-    /// The rows of a finished statement, partition by partition, stopping at
-    /// `limit` when one was asked for.
+    /// The rows of a finished statement, partition by partition. No further
+    /// partition is read once `limit` is reached, and rows past it from a
+    /// later partition are dropped; the first partition is returned whole.
     async fn read_rows(
         &self,
         statement: &Value,
@@ -363,6 +364,7 @@ impl SnowflakeProvider {
     ) -> Result<Vec<Vec<Value>>, String> {
         let wanted = limit.map_or(usize::MAX, |limit| limit as usize);
         let mut rows = partition_rows(statement, statement, 0, columns.len())?;
+        let first_partition = rows.len();
 
         for index in 1..partition_count(statement) {
             if rows.len() >= wanted {
@@ -372,16 +374,13 @@ impl SnowflakeProvider {
                 .get("statementHandle")
                 .and_then(|h| h.as_str())
                 .ok_or(MISSING_HANDLE)?;
-            let url = format!(
-                "{}/{handle}/result?partition={index}",
-                self.statements_url()
-            );
+            let url = partition_url(&self.statements_url(), handle, index);
             let body =
                 fetch_partition(&self.client, &url, &self.token, self.auth_type, index).await?;
             rows.extend(partition_rows(statement, &body, index, columns.len())?);
         }
 
-        rows.truncate(wanted);
+        rows.truncate(wanted.max(first_partition));
         Ok(rows)
     }
 
@@ -457,6 +456,11 @@ fn error_message(body: &Value) -> String {
         .and_then(|m| m.as_str())
         .unwrap_or("Snowflake statement failed")
         .to_string()
+}
+
+/// Where a later partition of a statement's rows is fetched from.
+fn partition_url(statements_url: &str, handle: &str, index: usize) -> String {
+    format!("{statements_url}/{handle}?partition={index}")
 }
 
 fn partition_count(result: &Value) -> usize {
@@ -743,7 +747,6 @@ impl DatasourceProvider for SnowflakeProvider {
         let database = self.database.clone();
         let schema = self.schema.clone();
         let role = self.role.clone();
-        let api_base = self.api_base.clone();
         let sql = sql.to_string();
 
         let (tx, stream) = super::sqlx_common::make_arrow_stream_channel();
@@ -1025,9 +1028,7 @@ impl DatasourceProvider for SnowflakeProvider {
                     match handle_opt.as_deref() {
                         None => Err(MISSING_HANDLE.to_string()),
                         Some(handle) => {
-                            let url = format!(
-                                "{api_base}/api/v2/statements/{handle}/result?partition={partition_idx}"
-                            );
+                            let url = partition_url(&statements_url, handle, partition_idx);
                             fetch_partition(&client, &url, &token, auth_type, partition_idx)
                                 .await
                                 .and_then(|body| {
@@ -1114,6 +1115,7 @@ impl DatasourceProvider for SnowflakeProvider {
         match self
             .execute_query("SHOW DATABASES", None, None, false, None)
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 // SHOW DATABASES returns: (created_on, name, is_default, is_current, origin, owner, ...)
@@ -1140,6 +1142,7 @@ impl DatasourceProvider for SnowflakeProvider {
         match self
             .execute_query("SHOW WAREHOUSES", None, None, false, None)
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 // SHOW WAREHOUSES returns: (name, state, type, size, ...)

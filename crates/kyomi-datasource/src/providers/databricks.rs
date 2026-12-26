@@ -206,10 +206,7 @@ impl DatabricksProvider {
 
     /// Build the URL for fetching a result chunk.
     fn chunk_url(&self, statement_id: &str, chunk_index: u64) -> String {
-        format!(
-            "{}/api/2.0/sql/statements/{statement_id}/result/chunks/{chunk_index}",
-            self.api_base
-        )
+        result_chunk_url(&self.api_base, statement_id, chunk_index)
     }
 
     /// Submit a SQL statement and wait for results.
@@ -370,6 +367,10 @@ impl DatabricksProvider {
         check_row_total(initial_result, all_rows.len() as u64)?;
         Ok(all_rows)
     }
+}
+
+fn result_chunk_url(api_base: &str, statement_id: &str, chunk_index: u64) -> String {
+    format!("{api_base}/api/2.0/sql/statements/{statement_id}/result/chunks/{chunk_index}")
 }
 
 fn next_chunk_index(chunk: &Value) -> Option<u64> {
@@ -911,8 +912,7 @@ impl DatasourceProvider for DatabricksProvider {
                 }
 
                 let Some(ci) = next_chunk else { break };
-                let chunk_url =
-                    format!("{api_base}/api/2.0/sql/statements/{statement_id}/result/chunks/{ci}");
+                let chunk_url = result_chunk_url(&api_base, &statement_id, ci);
                 pending = match fetch_chunk(&client, &chunk_url, &token, ci).await {
                     Ok(chunk) => {
                         next_chunk = next_chunk_index(&chunk);
@@ -960,6 +960,7 @@ impl DatasourceProvider for DatabricksProvider {
         match self
             .execute_query("SHOW CATALOGS", None, None, false, None)
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 let mut items: Vec<String> =

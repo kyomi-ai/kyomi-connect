@@ -74,3 +74,9 @@ async fn endpoint_without_a_ticket_fails() {
     }
     assert!(failed);
 }
+
+#[tokio::test]
+async fn listing_a_failed_query_is_an_error() {
+    let listing = provider().await.list_schemas().await;
+    assert!(listing.error.is_some());
+}

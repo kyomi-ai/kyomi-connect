@@ -351,6 +351,16 @@ pub fn batch_to_ipc_bytes(batch: &RecordBatch) -> Result<Vec<u8>, arrow::error::
 // Shared JSON-to-Arrow conversion for REST API providers
 // ---------------------------------------------------------------------------
 
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "clickhouse",
+    feature = "bigquery",
+    feature = "snowflake",
+    feature = "databricks",
+    feature = "sqlserver",
+    feature = "synapse"
+))]
 /// The batch of a buffered query. A batch that cannot be built fails the query:
 /// its error is returned rather than a result without rows.
 pub(crate) fn finish_query_batch(
@@ -507,6 +517,16 @@ pub fn json_value_to_arrow(
 mod tests {
     use super::*;
 
+    #[cfg(any(
+        feature = "postgres",
+        feature = "mysql",
+        feature = "clickhouse",
+        feature = "bigquery",
+        feature = "snowflake",
+        feature = "databricks",
+        feature = "sqlserver",
+        feature = "synapse"
+    ))]
     #[test]
     fn batch_that_cannot_be_built_is_an_error() {
         let columns = vec![
