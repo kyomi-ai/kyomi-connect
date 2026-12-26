@@ -643,7 +643,9 @@ impl BigQueryProvider {
         }
     }
 
-    /// Fetch query results from a completed job.
+    /// Fetch query results from a completed job: every page, up to the row
+    /// limit. A page is limited by size too, so one request can return fewer
+    /// rows than were asked for, with a token for the rest.
     async fn get_query_results(
         &self,
         job_id: &str,
@@ -652,34 +654,37 @@ impl BigQueryProvider {
         offset: Option<u32>,
         job_body: &Value,
     ) -> Result<Value, Error> {
-        let effective_limit = limit.unwrap_or(1000);
+        let effective_limit = limit.unwrap_or(1000) as usize;
         let effective_offset = offset.unwrap_or(0);
 
-        let mut url = format!(
-            "{}/projects/{}/queries/{job_id}?maxResults={effective_limit}&startIndex={effective_offset}",
+        let url = format!(
+            "{}/projects/{}/queries/{job_id}",
             self.api_base, self.billing_project
         );
-        if !location.is_empty() {
-            url.push_str(&format!("&location={location}"));
+        let mut request = ResultsPageRequest {
+            url,
+            location: location.to_string(),
+            max_results: effective_limit as u64,
+            start: PageStart::Index(u64::from(effective_offset)),
+        };
+
+        let mut results_body = fetch_results_page(&self.client, &self.auth, &request).await?;
+        let mut rows = take_rows(&mut results_body);
+        let mut token = page_token(&results_body);
+
+        while let Some(next) = token {
+            if rows.len() >= effective_limit {
+                break;
+            }
+            request.max_results = (effective_limit - rows.len()) as u64;
+            request.start = PageStart::Token(next);
+            let mut page = fetch_results_page(&self.client, &self.auth, &request).await?;
+            let page_rows = take_rows(&mut page);
+            token = next_page_token(&page, &request, page_rows.len())?;
+            rows.extend(page_rows);
         }
 
-        let response = self
-            .auth
-            .send(|t| t.authorize(self.client.get(&url)))
-            .await
-            .map_err(|e| {
-                e.into_error(|e| Error::Internal(format!("BigQuery get results failed: {e}")))
-            })?;
-
-        let (status_code, mut results_body) = response
-            .read_json(|e| {
-                Error::Internal(format!("Failed to parse BigQuery results response: {e}"))
-            })
-            .await?;
-        if status_code.is_client_error() || status_code.is_server_error() {
-            let msg = extract_bigquery_error(&results_body);
-            return Err(Error::Internal(msg));
-        }
+        results_body["rows"] = Value::Array(rows);
 
         // Merge statistics from the job body into the results
         if let Some(stats) = job_body.get("statistics") {
@@ -687,6 +692,92 @@ impl BigQueryProvider {
         }
 
         Ok(results_body)
+    }
+}
+
+/// Where a page of results starts.
+enum PageStart {
+    /// The first request: a row offset.
+    Index(u64),
+    /// Every later one: the token the previous page returned.
+    Token(String),
+}
+
+struct ResultsPageRequest {
+    url: String,
+    location: String,
+    max_results: u64,
+    start: PageStart,
+}
+
+/// Fetch one page of results, within the query timeout.
+async fn fetch_results_page(
+    client: &reqwest::Client,
+    auth: &RequestAuth,
+    request: &ResultsPageRequest,
+) -> Result<Value, Error> {
+    let mut query = vec![("maxResults", request.max_results.to_string())];
+    match &request.start {
+        PageStart::Index(index) => query.push(("startIndex", index.to_string())),
+        PageStart::Token(token) => query.push(("pageToken", token.clone())),
+    }
+    if !request.location.is_empty() {
+        query.push(("location", request.location.clone()));
+    }
+
+    tokio::time::timeout(crate::DATASOURCE_TIMEOUT_QUERY, async {
+        let response = auth
+            .send(|t| t.authorize(client.get(&request.url).query(&query)))
+            .await
+            .map_err(|e| {
+                e.into_error(|e| Error::Internal(format!("BigQuery get results failed: {e}")))
+            })?;
+        let (status_code, body) = response
+            .read_json(|e| {
+                Error::Internal(format!("Failed to parse BigQuery results response: {e}"))
+            })
+            .await?;
+        if status_code.is_client_error() || status_code.is_server_error() {
+            return Err(Error::Internal(extract_bigquery_error(&body)));
+        }
+        Ok(body)
+    })
+    .await
+    .map_err(|_| {
+        Error::Internal(format!(
+            "BigQuery results fetch timed out after {}s",
+            crate::DATASOURCE_TIMEOUT_QUERY.as_secs()
+        ))
+    })?
+}
+
+fn take_rows(page: &mut Value) -> Vec<Value> {
+    match page.get_mut("rows").map(Value::take) {
+        Some(Value::Array(rows)) => rows,
+        _ => Vec::new(),
+    }
+}
+
+fn page_token(page: &Value) -> Option<String> {
+    page.get("pageToken")
+        .and_then(|t| t.as_str())
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+}
+
+/// The token for the page after `page`, fetched by `request`. A page with no
+/// rows that returns the token it was asked with cannot make progress.
+fn next_page_token(
+    page: &Value,
+    request: &ResultsPageRequest,
+    rows: usize,
+) -> Result<Option<String>, Error> {
+    let next = page_token(page);
+    match (&request.start, &next) {
+        (PageStart::Token(sent), Some(next)) if rows == 0 && sent == next => Err(Error::Internal(
+            "BigQuery returned an empty result page that does not advance".into(),
+        )),
+        _ => Ok(next),
     }
 }
 
@@ -868,15 +959,11 @@ impl DatasourceProvider for BigQueryProvider {
             }
         }
 
-        let record_batch = arrow_builder.and_then(|builder| {
-            builder
-                .finish()
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "BigQuery Arrow batch construction failed");
-                    e
-                })
-                .ok()
-        });
+        let record_batch = match crate::arrow_builder::finish_query_batch(arrow_builder, "BigQuery")
+        {
+            Ok(batch) => batch,
+            Err(e) => return Ok(QueryResult::error(e)),
+        };
 
         // Extract total rows from the query response (available at zero cost
         // from the BigQuery API — only conditionally populated based on caller).
@@ -1146,50 +1233,27 @@ impl DatasourceProvider for BigQueryProvider {
 
             let (job_body, bytes_processed) = job_body;
 
-            // Paginate through results using startIndex/maxResults.
-            let mut offset: u64 = 0;
+            // Page through the results: the first request by row index, each
+            // later one by the token the previous page returned.
             let mut columns: Vec<crate::provider::ColumnInfo> = Vec::new();
             let mut schema_sent = false;
             let mut chunk_index: u32 = 0;
             let mut total_rows_returned: u64 = 0;
+            let mut request = ResultsPageRequest {
+                url: format!("{api_base}/projects/{billing_project}/queries/{job_id}"),
+                location: location.clone(),
+                max_results: u64::from(page_size),
+                start: PageStart::Index(0),
+            };
 
             loop {
-                let mut url = format!(
-                    "{api_base}/projects/{billing_project}/queries/{job_id}?maxResults={page_size}&startIndex={offset}",
-                );
-                if !location.is_empty() {
-                    url.push_str(&format!("&location={location}"));
-                }
-
-                let resp = match auth.send(|t| t.authorize(client.get(&url))).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = tx
-                            .send(Err(e.into_error(|e| {
-                                Error::Internal(format!("BigQuery results fetch failed: {e}"))
-                            })))
-                            .await;
-                        return;
-                    }
-                };
-
-                let (status_code, mut page) = match resp
-                    .read_json(|e| {
-                        Error::Internal(format!("Failed to parse BigQuery results page: {e}"))
-                    })
-                    .await
-                {
-                    Ok(v) => v,
+                let mut page = match fetch_results_page(&client, &auth, &request).await {
+                    Ok(page) => page,
                     Err(e) => {
                         let _ = tx.send(Err(e)).await;
                         return;
                     }
                 };
-                if status_code.is_client_error() || status_code.is_server_error() {
-                    let msg = extract_bigquery_error(&page);
-                    let _ = tx.send(Err(Error::Internal(msg))).await;
-                    return;
-                }
 
                 // Merge statistics on first page.
                 if !schema_sent && let Some(stats) = job_body.get("statistics") {
@@ -1297,20 +1361,15 @@ impl DatasourceProvider for BigQueryProvider {
                         }
                     }
                     total_rows_returned += rows_in_page as u64;
-                    offset += rows_in_page as u64;
                 }
 
-                // BigQuery returns a pageToken when more rows exist beyond this page.
-                // Guard: if zero rows but pageToken present (non-standard), break to
-                // avoid spinning on the same startIndex.
-                let has_more = rows_in_page > 0
-                    && page
-                        .get("pageToken")
-                        .and_then(|t| t.as_str())
-                        .is_some_and(|s| !s.is_empty());
-
-                if !has_more {
-                    break;
+                match next_page_token(&page, &request, rows_in_page) {
+                    Ok(Some(token)) => request.start = PageStart::Token(token),
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
                 }
             }
 
@@ -1758,6 +1817,9 @@ fn format_bytes(bytes: i64) -> String {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod partial_results_tests;
 
 #[cfg(test)]
 mod tests {

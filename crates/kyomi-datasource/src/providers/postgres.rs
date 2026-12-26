@@ -335,15 +335,11 @@ impl DatasourceProvider for PostgresProvider {
             }
         }
 
-        let record_batch = arrow_builder.and_then(|builder| {
-            builder
-                .finish()
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "PostgreSQL Arrow batch construction failed");
-                    e
-                })
-                .ok()
-        });
+        let record_batch =
+            match crate::arrow_builder::finish_query_batch(arrow_builder, "PostgreSQL") {
+                Ok(batch) => batch,
+                Err(e) => return Ok(QueryResult::error(e)),
+            };
 
         let row_count = record_batch.as_ref().map_or(0, |b| b.num_rows());
         let has_more = row_count == effective_limit as usize;
@@ -462,6 +458,7 @@ impl DatasourceProvider for PostgresProvider {
                 None,
             )
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 let items =
@@ -487,6 +484,7 @@ impl DatasourceProvider for PostgresProvider {
                 None,
             )
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 let items =
@@ -933,3 +931,6 @@ mod tests {
         assert_eq!(extract_character_position(msg), None);
     }
 }
+
+#[cfg(test)]
+mod partial_results_tests;

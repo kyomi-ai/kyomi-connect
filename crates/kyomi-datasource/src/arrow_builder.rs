@@ -351,6 +351,31 @@ pub fn batch_to_ipc_bytes(batch: &RecordBatch) -> Result<Vec<u8>, arrow::error::
 // Shared JSON-to-Arrow conversion for REST API providers
 // ---------------------------------------------------------------------------
 
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "clickhouse",
+    feature = "bigquery",
+    feature = "snowflake",
+    feature = "databricks",
+    feature = "sqlserver",
+    feature = "synapse"
+))]
+/// The batch of a buffered query. A batch that cannot be built fails the query:
+/// its error is returned rather than a result without rows.
+pub(crate) fn finish_query_batch(
+    builder: Option<ArrowResultBuilder>,
+    provider: &str,
+) -> Result<Option<RecordBatch>, String> {
+    builder
+        .map(ArrowResultBuilder::finish)
+        .transpose()
+        .map_err(|e| {
+            tracing::error!(error = %e, "{provider} Arrow batch construction failed");
+            format!("{provider} Arrow batch construction failed: {e}")
+        })
+}
+
 /// Convert a JSON value to the appropriate Arrow type and append it to the builder.
 ///
 /// Used by REST API providers (ClickHouse, BigQuery, Snowflake, Databricks)
@@ -491,6 +516,39 @@ pub fn json_value_to_arrow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(
+        feature = "postgres",
+        feature = "mysql",
+        feature = "clickhouse",
+        feature = "bigquery",
+        feature = "snowflake",
+        feature = "databricks",
+        feature = "sqlserver",
+        feature = "synapse"
+    ))]
+    #[test]
+    fn batch_that_cannot_be_built_is_an_error() {
+        let columns = vec![
+            ColumnInfo {
+                name: "n".into(),
+                col_type: SimpleType::Number,
+            },
+            ColumnInfo {
+                name: "m".into(),
+                col_type: SimpleType::Number,
+            },
+        ];
+        let mut builder = ArrowResultBuilder::new(&columns);
+        builder.append_f64(0, 1.0);
+        builder.finish_row();
+        let error = finish_query_batch(Some(builder), "Test").unwrap_err();
+        assert!(
+            error.starts_with("Test Arrow batch construction failed"),
+            "{error}"
+        );
+        assert!(finish_query_batch(None, "Test").unwrap().is_none());
+    }
     use arrow::array::{
         Array, BooleanArray, Date32Array, Float64Array, StringArray, Time64MicrosecondArray,
         TimestampMicrosecondArray,

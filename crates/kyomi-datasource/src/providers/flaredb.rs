@@ -235,8 +235,11 @@ impl DatasourceProvider for FlareDbProvider {
         let mut all_batches = Vec::new();
 
         for endpoint in flight_info.endpoint {
+            // The ticket is what fetches an endpoint's rows.
             let Some(ticket) = endpoint.ticket else {
-                continue;
+                return Ok(QueryResult::error(
+                    "FlareDB returned an endpoint without a ticket",
+                ));
             };
 
             let stream =
@@ -409,7 +412,12 @@ impl DatasourceProvider for FlareDbProvider {
 
             for endpoint in flight_info.endpoint {
                 let Some(ticket) = endpoint.ticket else {
-                    continue;
+                    let _ = tx
+                        .send(Err(kyomi_connect_protocol::Error::Internal(
+                            "FlareDB returned an endpoint without a ticket".into(),
+                        )))
+                        .await;
+                    return;
                 };
 
                 let mut batch_stream = match tokio::time::timeout(
@@ -605,7 +613,8 @@ impl DatasourceProvider for FlareDbProvider {
                 false,
                 None,
             )
-            .await;
+            .await
+            .and_then(crate::provider::QueryResult::into_success);
 
         match result {
             Ok(qr) => {
@@ -625,3 +634,6 @@ impl DatasourceProvider for FlareDbProvider {
         tracing::debug!("FlareDB provider closed");
     }
 }
+
+#[cfg(test)]
+mod partial_results_tests;

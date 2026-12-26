@@ -322,15 +322,10 @@ impl DatasourceProvider for MySqlProvider {
             }
         }
 
-        let record_batch = arrow_builder.and_then(|builder| {
-            builder
-                .finish()
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "MySQL Arrow batch construction failed");
-                    e
-                })
-                .ok()
-        });
+        let record_batch = match crate::arrow_builder::finish_query_batch(arrow_builder, "MySQL") {
+            Ok(batch) => batch,
+            Err(e) => return Ok(QueryResult::error(e)),
+        };
 
         let row_count = record_batch.as_ref().map_or(0, |b| b.num_rows());
         let has_more = row_count == effective_limit as usize;
@@ -451,6 +446,7 @@ impl DatasourceProvider for MySqlProvider {
                 None,
             )
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 let items = crate::provider::extract_string_col_from_batch(
@@ -773,3 +769,6 @@ mod tests {
         assert_eq!(line, None);
     }
 }
+
+#[cfg(test)]
+mod partial_results_tests;

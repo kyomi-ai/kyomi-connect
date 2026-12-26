@@ -35,6 +35,7 @@
 //! |-------|------|-------------|
 //! | `oauth_access_token` | string | OAuth access token |
 
+use std::io::Read;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -83,8 +84,8 @@ enum AuthType {
 pub struct SnowflakeProvider {
     /// HTTP client for making requests.
     client: reqwest::Client,
-    /// Snowflake account identifier (e.g., `xy12345.us-east-1`).
-    account: String,
+    /// Account API origin, `https://{account}.snowflakecomputing.com`.
+    api_base: String,
     /// Bearer token for API requests (session token, OAuth token, or JWT).
     token: String,
     /// How the token was obtained, determines the token type header.
@@ -244,7 +245,7 @@ impl SnowflakeProvider {
 
         Ok(Self {
             client,
-            account,
+            api_base: format!("https://{account}.snowflakecomputing.com"),
             token,
             auth_type,
             warehouse,
@@ -256,10 +257,7 @@ impl SnowflakeProvider {
 
     /// Build the base URL for the Snowflake SQL API.
     fn statements_url(&self) -> String {
-        format!(
-            "https://{}.snowflakecomputing.com/api/v2/statements",
-            self.account
-        )
+        format!("{}/api/v2/statements", self.api_base)
     }
 
     /// Submit a SQL statement to the Snowflake REST API and wait for results.
@@ -347,9 +345,35 @@ impl SnowflakeProvider {
             if let Some(status_url) = statement_status {
                 return self.poll_statement_url(status_url).await;
             }
+            return Err(Error::Internal(
+                "Snowflake response missing statementHandle".into(),
+            ));
         }
 
         Ok(response_body)
+    }
+
+    /// Every row of a finished statement, partition by partition. A limit that
+    /// applies is already in the statement's SQL, so there is none here.
+    async fn read_rows(
+        &self,
+        statement: &Value,
+        columns: &[ColumnInfo],
+    ) -> Result<Vec<Vec<Value>>, String> {
+        let mut rows = partition_rows(statement, statement, 0, columns.len())?;
+
+        for index in 1..partition_count(statement) {
+            let handle = statement
+                .get("statementHandle")
+                .and_then(|h| h.as_str())
+                .ok_or(MISSING_HANDLE)?;
+            let url = partition_url(&self.statements_url(), handle, index);
+            let body =
+                fetch_partition(&self.client, &url, &self.token, self.auth_type, index).await?;
+            rows.extend(partition_rows(statement, &body, index, columns.len())?);
+        }
+
+        Ok(rows)
     }
 
     /// Poll a Snowflake statement by handle until it completes.
@@ -386,9 +410,14 @@ impl SnowflakeProvider {
                 .await
                 .map_err(|e| Error::Internal(format!("Snowflake poll failed: {e}")))?;
 
+            let status = response.status();
             let body: Value = response.json().await.map_err(|e| {
                 Error::Internal(format!("Failed to parse Snowflake poll response: {e}"))
             })?;
+
+            if status.is_client_error() || status.is_server_error() {
+                return Err(Error::Internal(error_message(&body)));
+            }
 
             let code = body.get("code").and_then(|c| c.as_str()).unwrap_or("");
 
@@ -410,6 +439,139 @@ impl SnowflakeProvider {
             return Ok(body);
         }
     }
+}
+
+const MISSING_HANDLE: &str = "Snowflake: missing statementHandle for multi-partition fetch";
+
+fn error_message(body: &Value) -> String {
+    body.get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("Snowflake statement failed")
+        .to_string()
+}
+
+/// Where a later partition of a statement's rows is fetched from.
+fn partition_url(statements_url: &str, handle: &str, index: usize) -> String {
+    format!("{statements_url}/{handle}?partition={index}")
+}
+
+fn partition_count(result: &Value) -> usize {
+    result
+        .get("resultSetMetaData")
+        .and_then(|m| m.get("partitionInfo"))
+        .and_then(|p| p.as_array())
+        .map_or(1, |partitions| partitions.len().max(1))
+}
+
+/// The rows of partition `index`, whose body is `partition`, checked against
+/// the `rowCount` the statement's `partitionInfo` states. A partition without
+/// `data` has none, so it must be one that announces none; the first may also
+/// belong to a statement that announces nothing.
+fn partition_rows(
+    statement: &Value,
+    partition: &Value,
+    index: usize,
+    column_count: usize,
+) -> Result<Vec<Vec<Value>>, String> {
+    let expected = statement
+        .get("resultSetMetaData")
+        .and_then(|m| m.get("partitionInfo"))
+        .and_then(|p| p.get(index))
+        .and_then(|p| p.get("rowCount"))
+        .and_then(|n| n.as_u64());
+
+    let described = partition
+        .get("resultSetMetaData")
+        .and_then(|m| m.get("rowType"))
+        .and_then(|rt| rt.as_array());
+    if described.is_some_and(|columns| columns.len() != column_count) {
+        return Err("Snowflake schema changed between partitions".into());
+    }
+
+    let rows = match partition.get("data") {
+        None if index == 0 || expected == Some(0) => Vec::new(),
+        None => return Err(format!("Snowflake partition {index} has no rows")),
+        Some(data) => data
+            .as_array()
+            .ok_or_else(|| format!("Snowflake partition {index} data is not an array"))?
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .cloned()
+                    .ok_or_else(|| format!("Snowflake partition {index} row is not an array"))
+            })
+            .collect::<Result<_, _>>()?,
+    };
+
+    match expected {
+        Some(count) if count != rows.len() as u64 => Err(format!(
+            "Snowflake returned {} of the {count} rows of partition {index}",
+            rows.len()
+        )),
+        _ => Ok(rows),
+    }
+}
+
+/// Fetch one later partition, within the query timeout.
+async fn fetch_partition(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    auth_type: AuthType,
+    index: usize,
+) -> Result<Value, String> {
+    let mut request = client
+        .get(url)
+        .bearer_auth(token)
+        .header("Accept", "application/json");
+    if auth_type == AuthType::KeypairJwt {
+        request = request.header("X-Snowflake-Authorization-Token-Type", "KEYPAIR_JWT");
+    }
+
+    tokio::time::timeout(crate::DATASOURCE_TIMEOUT_QUERY, async {
+        let response = request
+            .send()
+            .await
+            .map_err(|e| format!("Snowflake partition {index} fetch failed: {e}"))?;
+        let status = response.status();
+        let gzipped = response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_some_and(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| format!("Snowflake partition {index} fetch failed: {e}"))?;
+        let body = read_json_body(&bytes, gzipped)
+            .map_err(|e| format!("Failed to parse Snowflake partition {index}: {e}"))?;
+        if status.is_client_error() || status.is_server_error() {
+            return Err(format!(
+                "Snowflake partition {index}: {}",
+                error_message(&body)
+            ));
+        }
+        Ok(body)
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "Snowflake partition {index} fetch timed out after {}s",
+            crate::DATASOURCE_TIMEOUT_QUERY.as_secs()
+        )
+    })?
+}
+
+/// Parse a partition body. Snowflake gzip-compresses later partitions; a body
+/// cut short fails here.
+fn read_json_body(bytes: &[u8], gzipped: bool) -> Result<Value, String> {
+    if !gzipped {
+        return serde_json::from_slice(bytes).map_err(|e| e.to_string());
+    }
+    let mut decompressed = Vec::new();
+    flate2::read::GzDecoder::new(bytes)
+        .read_to_end(&mut decompressed)
+        .map_err(|e| e.to_string())?;
+    serde_json::from_slice(&decompressed).map_err(|e| e.to_string())
 }
 
 #[async_trait::async_trait]
@@ -503,16 +665,14 @@ impl DatasourceProvider for SnowflakeProvider {
             })
             .unwrap_or_default();
 
-        // Extract row data from "data" array
-        let rows: Vec<Vec<Value>> = result
-            .get("data")
-            .and_then(|d| d.as_array())
-            .map(|data| {
-                data.iter()
-                    .map(|row| row.as_array().cloned().unwrap_or_default())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Every partition's rows.
+        let rows = match self.read_rows(&result, &columns).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(error = %e, "Snowflake result fetch failed");
+                return Ok(QueryResult::error(e));
+            }
+        };
 
         // Build Arrow RecordBatch from the JSON rows (sole data path).
         let mut arrow_builder = if !columns.is_empty() {
@@ -527,15 +687,11 @@ impl DatasourceProvider for SnowflakeProvider {
             }
         }
 
-        let record_batch = arrow_builder.and_then(|builder| {
-            builder
-                .finish()
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "Snowflake Arrow batch construction failed");
-                    e
-                })
-                .ok()
-        });
+        let record_batch =
+            match crate::arrow_builder::finish_query_batch(arrow_builder, "Snowflake") {
+                Ok(batch) => batch,
+                Err(e) => return Ok(QueryResult::error(e)),
+            };
 
         let row_count = record_batch.as_ref().map_or(0, |b| b.num_rows());
         let has_more = row_count == effective_limit as usize;
@@ -583,7 +739,6 @@ impl DatasourceProvider for SnowflakeProvider {
         let database = self.database.clone();
         let schema = self.schema.clone();
         let role = self.role.clone();
-        let account = self.account.clone();
         let sql = sql.to_string();
 
         let (tx, stream) = super::sqlx_common::make_arrow_stream_channel();
@@ -741,6 +896,7 @@ impl DatasourceProvider for SnowflakeProvider {
                         }
                     };
 
+                    let poll_http_status = poll_resp.status();
                     let poll_body: serde_json::Value = match poll_resp.json().await {
                         Ok(v) => v,
                         Err(e) => {
@@ -752,6 +908,15 @@ impl DatasourceProvider for SnowflakeProvider {
                             return;
                         }
                     };
+
+                    if poll_http_status.is_client_error() || poll_http_status.is_server_error() {
+                        let _ = tx
+                            .send(Err(kyomi_connect_protocol::Error::Internal(error_message(
+                                &poll_body,
+                            ))))
+                            .await;
+                        return;
+                    }
 
                     let poll_code = poll_body.get("code").and_then(|c| c.as_str()).unwrap_or("");
                     if poll_code == "333334" {
@@ -837,172 +1002,47 @@ impl DatasourceProvider for SnowflakeProvider {
                 return;
             }
 
-            // Determine partition count from resultSetMetaData.partitionInfo.
-            let partition_count = result_body
-                .get("resultSetMetaData")
-                .and_then(|m| m.get("partitionInfo"))
-                .and_then(|p| p.as_array())
-                .map(|arr| arr.len())
-                .unwrap_or(1)
-                .max(1);
+            let partition_count = partition_count(&result_body);
 
             let mut chunk_index: u32 = 0;
             let mut total_rows_returned: u64 = 0;
 
-            // Partition 0: inline data in result_body["data"].
-            {
-                let rows: Vec<Vec<serde_json::Value>> = result_body
-                    .get("data")
-                    .and_then(|d| d.as_array())
-                    .map(|data| {
-                        data.iter()
-                            .map(|row| row.as_array().cloned().unwrap_or_default())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                if !rows.is_empty() {
-                    let mut builder = ArrowResultBuilder::new(&columns);
-                    for row in &rows {
-                        snowflake_row_to_arrow(row, &columns, &mut builder);
-                    }
-                    match builder.finish_to_ipc() {
-                        Ok(ipc_bytes) => {
-                            if tx
-                                .send(Ok(ArrowStreamEvent::Batch {
-                                    ipc_bytes,
-                                    chunk_index,
-                                }))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                            chunk_index += 1;
-                            total_rows_returned += rows.len() as u64;
-                        }
-                        Err(e) => {
-                            let _ = tx
-                                .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                    "Arrow IPC serialization error: {e}"
-                                ))))
-                                .await;
-                            return;
-                        }
-                    }
-                }
-            }
-
-            // Remaining partitions: fetch via REST API.
+            // Partition 0 is inline; the others are fetched one by one.
             let handle_opt = result_body
                 .get("statementHandle")
                 .and_then(|h| h.as_str())
                 .map(String::from);
 
-            for partition_idx in 1..partition_count {
-                let handle = match handle_opt.as_deref() {
-                    Some(h) => h,
-                    None => {
-                        let _ = tx
-                            .send(Err(kyomi_connect_protocol::Error::Internal(
-                                "Snowflake: missing statementHandle for multi-partition fetch"
-                                    .into(),
-                            )))
-                            .await;
-                        return;
+            for partition_idx in 0..partition_count {
+                let rows = if partition_idx == 0 {
+                    partition_rows(&result_body, &result_body, 0, columns.len())
+                } else {
+                    match handle_opt.as_deref() {
+                        None => Err(MISSING_HANDLE.to_string()),
+                        Some(handle) => {
+                            let url = partition_url(&statements_url, handle, partition_idx);
+                            fetch_partition(&client, &url, &token, auth_type, partition_idx)
+                                .await
+                                .and_then(|body| {
+                                    partition_rows(
+                                        &result_body,
+                                        &body,
+                                        partition_idx,
+                                        columns.len(),
+                                    )
+                                })
+                        }
                     }
                 };
-
-                let part_url = format!(
-                    "https://{account}.snowflakecomputing.com/api/v2/statements/{handle}/result?partition={partition_idx}"
-                );
-
-                let mut part_req = client
-                    .get(&part_url)
-                    .bearer_auth(&token)
-                    .header("Accept", "application/json");
-                if auth_type == AuthType::KeypairJwt {
-                    part_req =
-                        part_req.header("X-Snowflake-Authorization-Token-Type", "KEYPAIR_JWT");
-                }
-
-                let part_resp =
-                    match tokio::time::timeout(crate::DATASOURCE_TIMEOUT_QUERY, part_req.send())
-                        .await
-                    {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(e)) => {
-                            let _ = tx
-                                .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                    "Snowflake partition {partition_idx} fetch failed: {e}"
-                                ))))
-                                .await;
-                            return;
-                        }
-                        Err(_) => {
-                            let _ = tx
-                                .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                    "Snowflake partition {partition_idx} fetch timed out after {}s",
-                                    crate::DATASOURCE_TIMEOUT_QUERY.as_secs()
-                                ))))
-                                .await;
-                            return;
-                        }
-                    };
-
-                let status_code = part_resp.status();
-                let part_body: serde_json::Value = match part_resp.json().await {
-                    Ok(v) => v,
+                let rows = match rows {
+                    Ok(rows) => rows,
                     Err(e) => {
                         let _ = tx
-                            .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                "Failed to parse Snowflake partition {partition_idx}: {e}"
-                            ))))
+                            .send(Err(kyomi_connect_protocol::Error::Internal(e)))
                             .await;
                         return;
                     }
                 };
-
-                if status_code.is_client_error() || status_code.is_server_error() {
-                    let msg = part_body
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("Snowflake partition fetch failed")
-                        .to_string();
-                    let _ = tx
-                        .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                            "Snowflake partition {partition_idx}: {msg}"
-                        ))))
-                        .await;
-                    return;
-                }
-
-                // Validate schema consistency.
-                let part_col_count = part_body
-                    .get("resultSetMetaData")
-                    .and_then(|m| m.get("rowType"))
-                    .and_then(|rt| rt.as_array())
-                    .map(|arr| arr.len())
-                    .unwrap_or(columns.len());
-
-                if part_col_count != columns.len() {
-                    let _ = tx
-                        .send(Err(kyomi_connect_protocol::Error::Internal(
-                            "Snowflake schema changed between partitions".into(),
-                        )))
-                        .await;
-                    return;
-                }
-
-                let rows: Vec<Vec<serde_json::Value>> = part_body
-                    .get("data")
-                    .and_then(|d| d.as_array())
-                    .map(|data| {
-                        data.iter()
-                            .map(|row| row.as_array().cloned().unwrap_or_default())
-                            .collect()
-                    })
-                    .unwrap_or_default();
 
                 if !rows.is_empty() {
                     let mut builder = ArrowResultBuilder::new(&columns);
@@ -1067,6 +1107,7 @@ impl DatasourceProvider for SnowflakeProvider {
         match self
             .execute_query("SHOW DATABASES", None, None, false, None)
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 // SHOW DATABASES returns: (created_on, name, is_default, is_current, origin, owner, ...)
@@ -1093,6 +1134,7 @@ impl DatasourceProvider for SnowflakeProvider {
         match self
             .execute_query("SHOW WAREHOUSES", None, None, false, None)
             .await
+            .and_then(crate::provider::QueryResult::into_success)
         {
             Ok(result) => {
                 // SHOW WAREHOUSES returns: (name, state, type, size, ...)
@@ -1430,6 +1472,9 @@ pub(crate) fn snowflake_row_to_arrow(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod partial_results_tests;
 
 #[cfg(test)]
 mod tests {
