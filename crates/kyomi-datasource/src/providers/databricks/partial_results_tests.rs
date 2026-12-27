@@ -200,3 +200,16 @@ async fn listing_a_failed_query_is_an_error() {
     let listing = provider(&server).list_catalogs().await;
     assert!(listing.error.is_some_and(|e| e.contains("denied")));
 }
+
+/// Databricks answers a query that matches nothing with the manifest's columns
+/// and no `data_array`.
+#[tokio::test]
+async fn empty_result_keeps_its_columns() {
+    let server = server(statement(0, json!({"row_count": 0})), None).await;
+    crate::providers::empty_result_support::assert_empty_keeps_columns(
+        &provider(&server),
+        "SELECT n FROM t WHERE false",
+        &["n"],
+    )
+    .await;
+}

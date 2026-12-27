@@ -281,12 +281,12 @@ impl DatasourceProvider for RedshiftProvider {
         // Execute with timeout
         let query_result = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_QUERY,
-            sqlx::query(sqlx::AssertSqlSafe(paginated_sql.as_str())).fetch_all(&self.pool),
+            sqlx_common::fetch_all_with_columns(&self.pool, &paginated_sql, pg_columns),
         )
         .await;
 
-        let rows_result = match query_result {
-            Ok(Ok(rows)) => rows,
+        let (rows_result, columns) = match query_result {
+            Ok(Ok(fetched)) => fetched,
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "Redshift query error");
                 return Ok(QueryResult {
@@ -318,8 +318,6 @@ impl DatasourceProvider for RedshiftProvider {
                 });
             }
         };
-
-        let columns = rows_result.first().map(pg_columns).unwrap_or_default();
 
         // Build Arrow RecordBatch (the sole data path — JSON rows are not populated).
         let mut arrow_builder = if !columns.is_empty() {
@@ -388,10 +386,10 @@ impl DatasourceProvider for RedshiftProvider {
         let (tx, stream) = sqlx_common::make_arrow_stream_channel();
 
         tokio::spawn(async move {
-            let row_stream = sqlx::query(sqlx::AssertSqlSafe(paginated_sql)).fetch(&pool);
             sqlx_common::drive_sqlx_stream_arrow(
                 tx,
-                row_stream,
+                pool,
+                paginated_sql,
                 total_rows,
                 chunk_size,
                 start,

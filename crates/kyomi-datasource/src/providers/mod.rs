@@ -41,6 +41,17 @@ pub(crate) mod aws_sigv4;
 #[cfg(feature = "postgres")]
 pub(crate) mod pg_values;
 
+#[cfg(all(
+    test,
+    any(
+        feature = "bigquery",
+        feature = "clickhouse",
+        feature = "databricks",
+        feature = "snowflake"
+    )
+))]
+pub(crate) mod empty_result_support;
+
 #[cfg(feature = "postgres")]
 pub mod postgres;
 

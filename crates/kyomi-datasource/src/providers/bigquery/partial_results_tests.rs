@@ -153,3 +153,20 @@ async fn pages_are_read_only_up_to_the_limit() {
     assert_eq!(result.record_batch.unwrap().num_rows(), 1);
     assert!(result.has_more);
 }
+
+/// BigQuery answers a query that matches nothing with a schema and no `rows`.
+#[tokio::test]
+async fn empty_result_keeps_its_columns() {
+    let body = json!({
+        "jobComplete": true,
+        "schema": {"fields": [{"name": "team", "type": "STRING"}, {"name": "n", "type": "INTEGER"}]},
+        "totalRows": "0",
+    });
+    let server = server(ResponseTemplate::new(200).set_body_json(body), Vec::new()).await;
+    crate::providers::empty_result_support::assert_empty_keeps_columns(
+        &provider(&server).await,
+        "SELECT team, n FROM t WHERE false",
+        &["team", "n"],
+    )
+    .await;
+}

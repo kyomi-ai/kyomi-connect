@@ -218,11 +218,18 @@ impl DataFusionClickHouseProvider {
         let reader = StreamReader::try_new(Cursor::new(collected.as_ref()), None)
             .map_err(|e| Error::Provider(format!("Failed to parse Arrow IPC: {e}")))?;
 
+        let schema = reader.schema();
         let mut batches = Vec::new();
         for batch in reader {
             let batch =
                 batch.map_err(|e| Error::Provider(format!("Failed to read Arrow batch: {e}")))?;
             batches.push(batch);
+        }
+
+        // A result with no rows may come with no batch; its schema still
+        // says what the columns are.
+        if batches.is_empty() {
+            batches.push(RecordBatch::new_empty(schema));
         }
 
         Ok(batches)

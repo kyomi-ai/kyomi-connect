@@ -6,12 +6,15 @@
 
 #[path = "value_support/execute.rs"]
 mod execute_support;
+#[path = "value_support/shape.rs"]
+mod shape_support;
 mod value_support;
 
 use arrow::datatypes::{DataType, TimeUnit};
 use execute_support::execute;
 use kyomi_datasource::provider::DatasourceProvider;
 use serde_json::json;
+use shape_support::assert_empty_keeps_columns;
 use value_support::{env_or, provider, read};
 
 async fn mysql() -> Box<dyn DatasourceProvider> {
@@ -132,4 +135,35 @@ async fn every_column_type_shows_its_value() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+#[ignore]
+async fn an_empty_result_keeps_its_columns() {
+    let db = mysql().await;
+    for statement in [
+        "DROP TABLE IF EXISTS er_sales",
+        "CREATE TABLE er_sales (id INT, total BIGINT UNSIGNED, price DECIMAL(10,2), \
+         ratio DOUBLE, paid BOOLEAN, flags BIT(8), team VARCHAR(20), code BINARY(4), \
+         note TEXT, blob_value BLOB, day DATE, at DATETIME(6), at_tz TIMESTAMP, \
+         opens TIME, born YEAR, extra JSON, mood ENUM('a','b'), picks SET('x','y'))",
+        "INSERT INTO er_sales VALUES (1, 2, 3.50, 4.5, TRUE, b'1', 'a', 'ab', 'n', 'b', \
+         '2026-01-02', '2026-01-02 03:04:05', '2026-01-02 03:04:05', '03:04:05', 2026, \
+         '{}', 'a', 'x')",
+    ] {
+        execute(db.as_ref(), statement).await;
+    }
+    for (full, empty) in [
+        (
+            "SELECT * FROM er_sales",
+            "SELECT * FROM er_sales WHERE 1 = 0",
+        ),
+        (
+            "SELECT team, COUNT(*) AS orders, SUM(total) AS total FROM er_sales GROUP BY team",
+            "SELECT team, COUNT(*) AS orders, SUM(total) AS total FROM er_sales \
+             WHERE 1 = 0 GROUP BY team",
+        ),
+    ] {
+        assert_empty_keeps_columns(db.as_ref(), full, empty).await;
+    }
 }

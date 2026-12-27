@@ -73,3 +73,40 @@ async fn listing_a_failed_query_is_an_error() {
     let listing = provider.list_databases().await;
     assert!(listing.error.is_some_and(|e| e.contains("denied")));
 }
+
+/// ClickHouse answers a query that matches nothing with `meta` and no data.
+#[tokio::test]
+async fn empty_result_keeps_its_columns() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("timezone"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("UTC"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("system.settings"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("0"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "meta": [{"name": "team", "type": "String"}, {"name": "n", "type": "UInt64"}],
+            "data": [],
+            "rows": 0,
+        })))
+        .mount(&server)
+        .await;
+    let url = reqwest::Url::parse(&server.uri()).unwrap();
+    let provider = ClickHouseProvider::new(
+        &json!({"host": url.host_str().unwrap(), "port": url.port().unwrap(), "database": "d"}),
+        &json!({"username": "u", "password": "p"}),
+    )
+    .await
+    .unwrap();
+    crate::providers::empty_result_support::assert_empty_keeps_columns(
+        &provider,
+        "SELECT team, n FROM t WHERE 0",
+        &["team", "n"],
+    )
+    .await;
+}
