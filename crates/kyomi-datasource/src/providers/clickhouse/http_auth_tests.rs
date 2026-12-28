@@ -227,3 +227,12 @@ async fn redirects_cannot_forward_authentication_headers() {
     assert_eq!(origin.received_requests().await.unwrap().len(), 5);
     assert!(destination.received_requests().await.unwrap().is_empty());
 }
+
+/// A profile with `extremes` adds the row twice more after a blank line.
+#[tokio::test]
+async fn the_timezone_is_read_under_extremes() {
+    let server = MockServer::start().await;
+    authenticated_response(&server, "SELECT timezone()", "UTC\n\nUTC\nUTC\n", "").await;
+    let provider = provider(&server.uri(), "").await;
+    assert!(provider.server_tz_is_utc);
+}
