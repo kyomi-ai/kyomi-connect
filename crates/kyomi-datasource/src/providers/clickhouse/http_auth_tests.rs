@@ -46,13 +46,16 @@ async fn every_http_path_authenticates_without_url_credentials() {
         .await;
     authenticated_response(&server, "SELECT 1", "1", PASSWORD).await;
     // Asked before each query.
-    authenticated_response(
-        &server,
-        stream_settings::SETTINGS_QUERY,
-        "output_format_json_quote_denormals=0=0\n",
-        PASSWORD,
-    )
-    .await;
+    Mock::given(method("POST"))
+        .and(header("X-ClickHouse-User", USERNAME))
+        .and(header("X-ClickHouse-Key", PASSWORD))
+        .and(body_string(stream_settings::SETTINGS_QUERY))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("output_format_json_quote_denormals=0=0\n"),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
     authenticated_response(&server, "EXPLAIN SELECT 1", "ok", PASSWORD).await;
     let response = r#"{"meta":[{"name":"name","type":"String"}],"data":[["fixture_db"]]}"#;
     // Query, discovery and streaming share this JSON response, while auth is required.
