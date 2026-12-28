@@ -165,8 +165,7 @@ pub(crate) fn query_error_message(error: &sqlx::Error) -> String {
 /// Run `sql` and return its rows with their columns.
 ///
 /// A row carries its own column metadata. With no rows there is none to read,
-/// so it comes from the statement, which the connection that ran the query
-/// still holds prepared.
+/// so the statement is prepared again for it.
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
 pub(crate) async fn fetch_all_with_columns<DB>(
     pool: &sqlx::Pool<DB>,
@@ -174,7 +173,7 @@ pub(crate) async fn fetch_all_with_columns<DB>(
     columns_of: fn(&[DB::Column]) -> Vec<ColumnInfo>,
 ) -> Result<(Vec<DB::Row>, Vec<ColumnInfo>), sqlx::Error>
 where
-    DB: sqlx::Database,
+    DB: sqlx::Database + sqlx::HasStatementCache,
     DB::Arguments: sqlx::IntoArguments<DB>,
     for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
 {
@@ -196,9 +195,12 @@ async fn statement_columns<DB>(
     columns_of: fn(&[DB::Column]) -> Vec<ColumnInfo>,
 ) -> Result<Vec<ColumnInfo>, sqlx::Error>
 where
-    DB: sqlx::Database,
+    DB: sqlx::Database + sqlx::HasStatementCache,
     for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
 {
+    // The query left its statement prepared on this connection, with the
+    // columns the tables had when it was first prepared (MySQL keeps them).
+    sqlx::Connection::clear_cached_statements(&mut *conn).await?;
     let statement = sqlx::Executor::prepare(
         conn,
         sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql.to_string())),
@@ -236,7 +238,7 @@ pub(crate) async fn drive_sqlx_stream_arrow<DB, FR>(
     columns_of: fn(&[DB::Column]) -> Vec<ColumnInfo>,
     convert_row_arrow: FR,
 ) where
-    DB: sqlx::Database,
+    DB: sqlx::Database + sqlx::HasStatementCache,
     DB::Arguments: sqlx::IntoArguments<DB>,
     for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
     FR: Fn(&DB::Row, &[ColumnInfo], &mut ArrowResultBuilder),
@@ -334,6 +336,9 @@ pub(crate) async fn drive_sqlx_stream_arrow<DB, FR>(
                         return;
                     }
                 }
+                // The database is done; a slow reader must not hold its
+                // connection.
+                drop(conn);
 
                 // Flush remaining rows
                 if let Some(remaining) = builder.take().filter(|b| b.row_count() > 0) {

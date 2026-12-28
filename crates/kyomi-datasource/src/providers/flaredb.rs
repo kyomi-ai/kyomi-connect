@@ -125,11 +125,21 @@ impl FlareDbProvider {
 }
 
 /// A batch of no rows with the schema the server gave for the statement.
-fn empty_batch(flight_info: FlightInfo) -> Result<RecordBatch, String> {
-    let schema = flight_info
+fn result_schema(flight_info: FlightInfo) -> Result<Schema, String> {
+    flight_info
         .try_decode_schema()
-        .map_err(|e| format!("FlareDB result schema could not be read: {e}"))?;
-    Ok(RecordBatch::new_empty(std::sync::Arc::new(schema)))
+        .map_err(|e| format!("FlareDB result schema could not be read: {e}"))
+}
+
+fn column_infos(schema: &Schema) -> Vec<ColumnInfo> {
+    schema
+        .fields()
+        .iter()
+        .map(|f| ColumnInfo {
+            name: f.name().clone(),
+            col_type: map_arrow_type(f.data_type()),
+        })
+        .collect()
 }
 
 /// Send the Schema event. `false` means the stream is over.
@@ -139,14 +149,7 @@ async fn send_schema(
     >,
     schema: &Schema,
 ) -> bool {
-    let columns: Vec<ColumnInfo> = schema
-        .fields()
-        .iter()
-        .map(|f| ColumnInfo {
-            name: f.name().clone(),
-            col_type: map_arrow_type(f.data_type()),
-        })
-        .collect();
+    let columns = column_infos(schema);
     let event = schema_to_ipc_bytes(schema)
         .map(
             |schema_ipc| kyomi_connect_protocol::ArrowStreamEvent::Schema {
@@ -347,10 +350,15 @@ impl DatasourceProvider for FlareDbProvider {
         // A result with no rows has no batch, but the statement's answer still
         // says what its columns are.
         if all_batches.is_empty() {
-            match empty_batch(flight_info) {
-                Ok(batch) => all_batches.push(batch),
+            let schema = match result_schema(flight_info) {
+                Ok(schema) => schema,
                 Err(reason) => return Ok(QueryResult::error(reason)),
+            };
+            // A statement such as `SET` has no columns at all.
+            if schema.fields().is_empty() {
+                return Ok(QueryResult::success_empty());
             }
+            all_batches.push(RecordBatch::new_empty(std::sync::Arc::new(schema)));
         }
 
         let all_batches = match all_batches
@@ -364,14 +372,7 @@ impl DatasourceProvider for FlareDbProvider {
 
         // Build column metadata from the first batch's schema.
         let first_schema = all_batches[0].schema();
-        let columns: Vec<ColumnInfo> = first_schema
-            .fields()
-            .iter()
-            .map(|f| ColumnInfo {
-                name: f.name().clone(),
-                col_type: map_arrow_type(f.data_type()),
-            })
-            .collect();
+        let columns = column_infos(&first_schema);
 
         let total_rows: usize = all_batches.iter().map(|b| b.num_rows()).sum();
         let has_more = total_rows == effective_limit as usize;
@@ -571,10 +572,18 @@ impl DatasourceProvider for FlareDbProvider {
 
             // A result with no rows has no batch to take the schema from.
             if !schema_sent {
-                let batch = match empty_batch(flight_info)
-                    .and_then(|batch| flaredb_values::displayable(&batch))
-                {
-                    Ok(batch) => batch,
+                // A statement such as `SET` has no columns, so there is
+                // nothing to make displayable.
+                let schema = result_schema(flight_info).and_then(|schema| {
+                    let schema = std::sync::Arc::new(schema);
+                    if schema.fields().is_empty() {
+                        return Ok(schema);
+                    }
+                    flaredb_values::displayable(&RecordBatch::new_empty(schema))
+                        .map(|batch| batch.schema())
+                });
+                let schema = match schema {
+                    Ok(schema) => schema,
                     Err(reason) => {
                         let _ = tx
                             .send(Err(kyomi_connect_protocol::Error::Internal(reason)))
@@ -582,7 +591,7 @@ impl DatasourceProvider for FlareDbProvider {
                         return;
                     }
                 };
-                if !send_schema(&tx, &batch.schema()).await {
+                if !send_schema(&tx, &schema).await {
                     return;
                 }
             }

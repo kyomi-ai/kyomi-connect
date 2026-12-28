@@ -6,7 +6,8 @@
 #[path = "value_support/shape.rs"]
 mod shape_support;
 
-use kyomi_datasource::provider::DatasourceProvider;
+use futures_util::StreamExt;
+use kyomi_datasource::provider::{DatasourceProvider, QueryStatus};
 use serde_json::json;
 use shape_support::assert_empty_keeps_columns;
 
@@ -33,4 +34,26 @@ async fn an_empty_result_keeps_its_columns() {
     let full = format!("SELECT * FROM {rows}");
     let empty = format!("SELECT * FROM {rows} WHERE false");
     assert_empty_keeps_columns(db.as_ref(), &full, &empty).await;
+}
+
+/// A statement that returns no columns at all still succeeds.
+#[tokio::test]
+#[ignore]
+async fn a_statement_with_no_columns_succeeds() {
+    let db = flaredb().await;
+    let statement = "SET datafusion.execution.batch_size = 8192";
+
+    let result = db
+        .execute_query(statement, None, None, false, None)
+        .await
+        .unwrap();
+    assert_eq!(result.status, QueryStatus::Success, "{:?}", result.error);
+
+    let mut stream = db
+        .execute_query_stream_arrow(statement, None, None, false, None)
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        event.unwrap();
+    }
 }

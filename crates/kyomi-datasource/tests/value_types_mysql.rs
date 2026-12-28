@@ -167,3 +167,29 @@ async fn an_empty_result_keeps_its_columns() {
         assert_empty_keeps_columns(db.as_ref(), full, empty).await;
     }
 }
+
+/// The statement stays prepared on its connection, so an empty result must not
+/// report the columns the table had when it was first prepared.
+#[tokio::test]
+#[ignore]
+async fn an_empty_result_has_the_columns_the_table_has_now() {
+    let db = mysql().await;
+    for statement in [
+        "DROP TABLE IF EXISTS er_renamed",
+        "CREATE TABLE er_renamed (id INT, old_name INT)",
+    ] {
+        execute(db.as_ref(), statement).await;
+    }
+    let query = "SELECT * FROM er_renamed";
+    let names = || async {
+        let result = db
+            .execute_query(query, None, None, false, None)
+            .await
+            .expect("query");
+        let columns = result.columns.expect("columns");
+        columns.into_iter().map(|c| c.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names().await, ["id", "old_name"]);
+    execute(db.as_ref(), "ALTER TABLE er_renamed RENAME COLUMN old_name TO new_name").await;
+    assert_eq!(names().await, ["id", "new_name"]);
+}

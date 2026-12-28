@@ -2,7 +2,9 @@
 //! for an ordinary user and for a read-only one (`readonly = 1`), who may not
 //! change settings.
 //!
-//! Run with: `cargo test -p kyomi-datasource --test value_types_clickhouse -- --ignored`.
+//! Run with: `cargo test -p kyomi-datasource --test value_types_clickhouse -- --ignored`,
+//! and again with `--features datafusion-providers`, which builds the provider
+//! that runs through DataFusion.
 //! Both users and the port are overridable with `KYOMI_TEST_CLICKHOUSE_PORT`,
 //! `..._USER`, `..._PASSWORD`, `..._RO_USER` and `..._RO_PASSWORD`.
 

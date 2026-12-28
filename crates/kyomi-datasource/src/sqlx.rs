@@ -1,9 +1,9 @@
 //! Shared upstream SQLx API used by datasource providers.
 pub use sqlx_core::arguments::IntoArguments;
 pub use sqlx_core::column::Column;
-#[cfg(all(test, feature = "ssh"))]
 pub use sqlx_core::connection::Connection;
 pub use sqlx_core::database::Database;
+pub use sqlx_core::database::HasStatementCache;
 pub use sqlx_core::error::Error;
 pub use sqlx_core::executor::Executor;
 pub use sqlx_core::pool::Pool;
