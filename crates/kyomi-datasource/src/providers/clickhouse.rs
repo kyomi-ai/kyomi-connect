@@ -219,12 +219,19 @@ impl ClickHouseProvider {
             )
             .await
             {
-                // The header names the zone on every response, including one
-                // whose row a profile's `offset` leaves out.
-                Ok(Ok(resp)) if resp.status().is_success() => resp
-                    .headers()
-                    .get("x-clickhouse-timezone")
-                    .is_none_or(|zone| zone == "UTC"),
+                Ok(Ok(resp)) if resp.status().is_success() => {
+                    let header = resp
+                        .headers()
+                        .get("x-clickhouse-timezone")
+                        .is_some_and(|zone| zone == "UTC");
+                    let body = resp.text().await.unwrap_or_default();
+                    // A profile's `offset` leaves the row out; the header is
+                    // there all the same.
+                    match body.trim() {
+                        "" => header,
+                        zone => zone == "UTC",
+                    }
+                }
                 _ => {
                     // If we can't determine the timezone, assume UTC (the most
                     // common ClickHouse configuration).
@@ -372,10 +379,11 @@ impl DatasourceProvider for ClickHouseProvider {
     ) -> kyomi_connect_protocol::Result<QueryResult> {
         let start = Instant::now();
 
-        let sql = without_format_clause(sql.trim().trim_end_matches(';'));
-        let prepared = super::sqlx_common::prepare_query(&sql, limit, offset, Dialect::ClickHouse);
+        let prepared = super::sqlx_common::prepare_query(sql, limit, offset, Dialect::ClickHouse);
 
-        let paginated_sql = &prepared.sql;
+        // Removed after the limit was written before it, on its own line: a
+        // comment ending the query cannot then take the limit in.
+        let paginated_sql = &without_format_clause(&prepared.sql);
         let effective_limit = limit.unwrap_or(1000);
 
         tracing::debug!(
@@ -577,6 +585,7 @@ impl DatasourceProvider for ClickHouseProvider {
                 plan.parameters,
             );
 
+            let asked = Instant::now();
             let resp = match tokio::time::timeout(
                 crate::DATASOURCE_TIMEOUT_QUERY,
                 client.post(&url).body(sql).send(),
@@ -614,7 +623,11 @@ impl DatasourceProvider for ClickHouseProvider {
                 return;
             }
 
-            stream::forward(resp, tx, plan, server_tz_is_utc, batch_rows, start).await;
+            let answered = stream::Timing {
+                start,
+                answered: asked.elapsed(),
+            };
+            stream::forward(resp, tx, plan, server_tz_is_utc, batch_rows, answered).await;
         });
 
         Ok(stream)

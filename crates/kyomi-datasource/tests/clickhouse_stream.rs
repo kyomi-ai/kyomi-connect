@@ -222,6 +222,41 @@ async fn a_failure_partway_reaches_the_reader_as_the_server_wrote_it() {
     assert_error(&timed_out, "TIMEOUT_EXCEEDED");
 }
 
+/// The queries the server is running whose text holds `marker`.
+async fn running(provider: &dyn DatasourceProvider, marker: &str) -> u64 {
+    let sql = format!(
+        "SELECT count() FROM system.processes WHERE query LIKE '%{marker}%' \
+         AND query NOT LIKE '%system.processes%'"
+    );
+    stream(provider, &sql).await.values[0]
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_dropped_reader_ends_the_query() {
+    let provider = admin().await;
+    let mut stream = provider
+        .execute_query_stream_arrow(
+            "SELECT number AS dropped_reader FROM system.numbers",
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    stream.next().await.unwrap().unwrap();
+    assert_eq!(running(provider.as_ref(), "dropped_reader").await, 1);
+
+    drop(stream);
+
+    let start = Instant::now();
+    while running(provider.as_ref(), "dropped_reader").await != 0 {
+        assert!(start.elapsed() < Duration::from_secs(40), "still running");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn no_rows_completes() {
@@ -239,10 +274,13 @@ async fn a_profile_limit_or_offset_does_not_shorten_a_result() {
         ("stream_limit_high", "limit = 25000"),
         ("stream_limit_low", "limit = 500"),
         ("stream_offset", "offset = 5"),
+        ("stream_extremes_limit", "extremes = 1, limit = 500"),
         // ClickHouse lets a read-only user override these two.
         ("stream_ro_limit", "readonly = 1, limit = 25000, offset = 5"),
         ("stream_ro", "readonly = 1"),
         ("stream_unset_bounds", "limit MIN 1000"),
+        ("stream_extremes", "extremes = 1"),
+        ("stream_few_rows", "max_result_rows = 200000"),
     ] {
         let provider = user_with(name, settings).await;
 
@@ -301,6 +339,28 @@ async fn a_cap_that_would_cut_quietly_is_an_error_instead() {
 
         assert_error(&streamed, setting);
     }
+}
+
+/// The settings read is not refused by a cap far below what it asks about, and
+/// `extremes` does not hide a cap.
+#[tokio::test]
+#[ignore]
+async fn the_settings_are_read_under_any_profile() {
+    let few = user_with("stream_five_rows", "max_result_rows = 5").await;
+    let streamed = stream(few.as_ref(), "SELECT number FROM numbers(3)").await;
+    assert_all(&streamed, 3);
+
+    let extremes = user_with(
+        "stream_extremes_time",
+        "extremes = 1, max_execution_time = 1, timeout_overflow_mode = 'break'",
+    )
+    .await;
+    let streamed = stream(
+        extremes.as_ref(),
+        "SELECT number + sleepEachRow(0.001) FROM numbers(100000) SETTINGS max_block_size = 100",
+    )
+    .await;
+    assert_error(&streamed, "TIMEOUT_EXCEEDED");
 }
 
 #[tokio::test]

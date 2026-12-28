@@ -20,8 +20,7 @@ async fn exception_in_the_response_body_fails() {
         .and(body_string_contains("FROM system.settings"))
         .and(body_string_contains("http_send_timeout"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string("output_format_json_quote_denormals\t0\t0\n"),
+            ResponseTemplate::new(200).set_body_string("output_format_json_quote_denormals=0=0\n"),
         )
         .mount(&server)
         .await;
@@ -98,8 +97,7 @@ async fn empty_result_keeps_its_columns() {
     Mock::given(method("POST"))
         .and(body_string_contains("http_send_timeout"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string("output_format_json_quote_denormals\t0\t0\n"),
+            ResponseTemplate::new(200).set_body_string("output_format_json_quote_denormals=0=0\n"),
         )
         .mount(&server)
         .await;

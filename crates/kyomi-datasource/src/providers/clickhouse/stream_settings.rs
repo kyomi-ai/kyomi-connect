@@ -18,8 +18,10 @@ use super::ResultFormat;
 /// Sent with every request of a streamed query, this one included.
 const NO_PROFILE_WINDOW: &str = "&limit=0&offset=0";
 
-pub(super) const SETTINGS_QUERY: &str = "SELECT name, value, readonly FROM system.settings \
-     WHERE name IN ('output_format_json_quote_denormals', 'http_send_timeout', \
+///
+/// One row, so that a profile's cap on result rows does not refuse it.
+pub(super) const SETTINGS_QUERY: &str = "SELECT arrayStringConcat(groupArray(concat(name, '=', value, \
+     '=', toString(readonly))), ';') FROM system.settings WHERE name IN ('output_format_json_quote_denormals', 'http_send_timeout', \
      'result_overflow_mode', 'max_result_rows', 'max_result_bytes', \
      'read_overflow_mode', 'max_rows_to_read', 'max_bytes_to_read', \
      'timeout_overflow_mode', 'max_execution_time')";
@@ -130,11 +132,13 @@ pub(super) async fn plan(
 }
 
 /// [`plan`] from the answer to [`SETTINGS_QUERY`].
-fn plan_from(rows: &str) -> Result<Plan, Error> {
-    let settings: HashMap<&str, (&str, bool)> = rows
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
+fn plan_from(answer: &str) -> Result<Plan, Error> {
+    // A profile with `extremes` adds rows of its own after a blank line.
+    let row = answer.lines().next().unwrap_or_default();
+    let settings: HashMap<&str, (&str, bool)> = row
+        .split(';')
+        .filter_map(|entry| {
+            let mut fields = entry.split('=');
             let name = fields.next()?;
             let value = fields.next()?;
             let changeable = fields.next()? == "0";
@@ -143,7 +147,7 @@ fn plan_from(rows: &str) -> Result<Plan, Error> {
         .collect();
     let Some(&(_, may_quote)) = settings.get("output_format_json_quote_denormals") else {
         return Err(Error::Internal(format!(
-            "Could not read this ClickHouse user's settings: {rows}"
+            "Could not read this ClickHouse user's settings: {answer}"
         )));
     };
     let number = |name: &str| {
@@ -190,8 +194,9 @@ fn plan_from(rows: &str) -> Result<Plan, Error> {
             }
         }
     }
-    // The server reports a result's size only once the query has ended.
-    if caps.result_bytes > 0 {
+    // Asked to end first, the server reports the result's size, and its answer
+    // begins when the query has finished rather than when it was read.
+    if caps.result_bytes > 0 || !caps.execution_time.is_zero() {
         parameters.push_str("&wait_end_of_query=1");
     }
     Ok(Plan {
@@ -209,13 +214,13 @@ mod tests {
     fn settings(rows: &[(&str, &str, bool)]) -> Plan {
         let mut all = vec![("output_format_json_quote_denormals", "0", true)];
         all.extend_from_slice(rows);
-        let body: String = all
+        let row: Vec<String> = all
             .iter()
-            .map(|(name, value, changeable)| {
-                format!("{name}\t{value}\t{}\n", u8::from(!changeable))
-            })
+            .map(|(name, value, changeable)| format!("{name}={value}={}", u8::from(!changeable)))
             .collect();
-        plan_from(&body).unwrap()
+        // With `extremes`, the row comes again after a blank line.
+        let answer = format!("{}\n\nanything=else=0\n", row.join(";"));
+        plan_from(&answer).unwrap()
     }
 
     #[test]

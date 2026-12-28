@@ -1,7 +1,9 @@
 //! One query, read as it arrives.
 //!
 //! ClickHouse answers `JSONCompact` as one JSON document. It is parsed while it
-//! is received, and its rows are passed on in batches.
+//! is received, and its rows are passed on in batches. The parser waits for its
+//! consumer on a thread of its own: on the runtime's blocking pool, enough
+//! paused consumers would stop all other blocking work.
 //!
 //! The response is received at the consumer's pace, through small fixed
 //! buffers. A server ends a query whose response it cannot write for
@@ -17,7 +19,7 @@ use std::time::{Duration, Instant};
 use kyomi_connect_protocol::{ArrowStreamEvent, Error};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::stream_settings::{Plan, Used};
 use super::{ResultFormat, RowParser, clickhouse_row_to_arrow, parse_meta};
@@ -33,6 +35,13 @@ const CHUNKS_WAITING: usize = 4;
 /// How much of the end of a response is kept, to find the server's error text.
 const TAIL_BYTES: usize = 16 * 1024;
 
+/// When a query was begun, and how long the server took to start answering it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Timing {
+    pub(super) start: Instant,
+    pub(super) answered: Duration,
+}
+
 /// Turn a successful response into stream events. `Complete` follows only a
 /// document that ended as it should and reported no exception.
 pub(super) async fn forward(
@@ -41,8 +50,9 @@ pub(super) async fn forward(
     plan: Plan,
     server_tz_is_utc: bool,
     batch_rows: usize,
-    start: Instant,
+    timing: Timing,
 ) {
+    let Timing { start, answered } = timing;
     let Plan {
         format,
         send_timeout,
@@ -66,7 +76,8 @@ pub(super) async fn forward(
     let longest_wait = stalled.clone();
     let (chunks, received) = mpsc::channel(CHUNKS_WAITING);
     let closed = events.clone();
-    let parser = tokio::task::spawn_blocking(move || {
+    let (parsed, parser) = oneshot::channel();
+    let parse = move || {
         let mut document = Document {
             events: &events,
             format,
@@ -117,12 +128,12 @@ pub(super) async fn forward(
                     result_bytes,
                     rows_read: read("rows_read"),
                     bytes_read: read("bytes_read"),
-                    elapsed: start.elapsed(),
+                    elapsed: answered,
                 };
                 match caps.reached(&used) {
                     Some(cut) => Err(Error::Internal(cut)),
                     None => Ok(ArrowStreamEvent::Complete {
-                        execution_time_ms: Some(used.elapsed.as_millis() as i64),
+                        execution_time_ms: Some(start.elapsed().as_millis() as i64),
                         bytes_processed: None,
                         total_chunks: document.batches,
                         total_rows_returned: document.rows,
@@ -132,19 +143,33 @@ pub(super) async fn forward(
         };
         // A failed send means the consumer has gone.
         let _ = events.blocking_send(last);
-    });
-
-    tokio::select! {
-        () = receive(response, chunks, &stalled) => {}
-        // Dropping the response closes the connection, which ends the query.
-        () = closed.closed() => {}
-    }
-
-    if let Err(e) = parser.await {
+        let _ = parsed.send(());
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("clickhouse-rows".into())
+        .spawn(parse)
+    {
         let _ = closed
             .send(Err(Error::Internal(format!(
                 "Failed to read ClickHouse response: {e}"
             ))))
+            .await;
+        return;
+    }
+
+    tokio::select! {
+        () = receive(response, chunks, &stalled) => {}
+        // Dropping the response closes the connection, and the server ends a
+        // query it can no longer write to.
+        () = closed.closed() => {}
+    }
+
+    // The parser says when it is done; a panic drops the sender without that.
+    if parser.await.is_err() {
+        let _ = closed
+            .send(Err(Error::Internal(
+                "Failed to read ClickHouse response".into(),
+            )))
             .await;
     }
 }

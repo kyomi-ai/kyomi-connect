@@ -68,6 +68,7 @@ async fn clickhouse_settings_and_format() {
         "FORMAT TSV SETTINGS max_threads = 1",
         "SETTINGS max_threads = 1 FORMAT TSV",
         "-- trailing\nSETTINGS max_threads = 1",
+        "-- trailing\nFORMAT JSON",
     ] {
         returns(
             db.as_ref(),
@@ -115,6 +116,13 @@ async fn sql_server_option_clause() {
         "SELECT name FROM sys.databases WHERE database_id = 1 OPTION (MAXDOP 1)",
         "SELECT name FROM sys.databases WHERE database_id = 1 ORDER BY name OPTION (MAXDOP 1)",
         "SELECT name FROM sys.databases WHERE database_id = 1 -- trailing\nOPTION (MAXDOP 1)",
+    ] {
+        returns(db.as_ref(), sql, 1).await;
+    }
+    for sql in [
+        "SELECT name FROM sys.databases WHERE database_id = 1 FOR JSON PATH",
+        "SELECT name FROM sys.databases WHERE database_id = 1 ORDER BY name FOR XML AUTO",
+        "SELECT name FROM sys.databases WHERE database_id = 1 FOR JSON AUTO OPTION (MAXDOP 1)",
     ] {
         returns(db.as_ref(), sql, 1).await;
     }

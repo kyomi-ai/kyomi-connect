@@ -6,7 +6,7 @@
 /// Whose quoting, comments and closing clauses to read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Dialect {
-    /// PostgreSQL, Redshift and Snowflake: none of the clauses here.
+    /// PostgreSQL, Redshift and Snowflake: no clause is moved.
     Other,
     /// `SETTINGS` and `FORMAT`.
     #[cfg(any(feature = "clickhouse", test))]
@@ -14,7 +14,7 @@ pub(crate) enum Dialect {
     /// `FOR UPDATE`, `FOR SHARE` and `LOCK IN SHARE MODE`.
     #[cfg(any(feature = "mysql", test))]
     MySql,
-    /// `OPTION (…)`, in SQL Server and Synapse.
+    /// `OPTION (…)`, `FOR JSON` and `FOR XML`, in SQL Server and Synapse.
     #[cfg(any(feature = "sqlserver", feature = "synapse", test))]
     TSql,
 }
@@ -161,14 +161,61 @@ fn starts_closing_clause(tokens: &[Token<'_>], i: usize, dialect: Dialect) -> bo
                 || token.is("LOCK") && next_is(1, "IN") && next_is(2, "SHARE")
         }
         #[cfg(any(feature = "sqlserver", feature = "synapse", test))]
-        Dialect::TSql => token.is("OPTION") && next_is(1, "("),
+        Dialect::TSql => {
+            token.is("OPTION") && next_is(1, "(")
+                || token.is("FOR") && (next_is(1, "JSON") || next_is(1, "XML"))
+        }
     }
+}
+
+/// Whether ClickHouse has an output format family of this name.
+#[cfg(any(feature = "clickhouse", test))]
+fn is_format_name(name: &str) -> bool {
+    const FAMILIES: &[&str] = &[
+        "arrow",
+        "avro",
+        "bson",
+        "capnproto",
+        "csv",
+        "custom",
+        "form",
+        "hash",
+        "json",
+        "linea",
+        "markdown",
+        "msgpack",
+        "mysql",
+        "native",
+        "npy",
+        "null",
+        "odbc",
+        "orc",
+        "parquet",
+        "postgresql",
+        "pretty",
+        "prometheus",
+        "protobuf",
+        "raw",
+        "rowbinary",
+        "sql",
+        "tabseparated",
+        "template",
+        "tsv",
+        "tskv",
+        "values",
+        "vertical",
+        "xml",
+    ];
+    let name = name.to_ascii_lowercase();
+    FAMILIES.iter().any(|family| name.starts_with(family))
 }
 
 /// `FORMAT name`, last or followed by `SETTINGS`.
 #[cfg(any(feature = "clickhouse", test))]
 fn is_format_clause(tokens: &[Token<'_>], i: usize) -> bool {
-    let named = tokens.get(i + 1).is_some_and(Token::is_word)
+    let named = tokens
+        .get(i + 1)
+        .is_some_and(|name| is_format_name(name.text))
         && tokens.get(i + 2).is_none_or(|t| t.is("SETTINGS"));
     let used_as_name = i == 0
         || ["FROM", "JOIN", "SELECT", "AS", ",", "."]
@@ -177,10 +224,14 @@ fn is_format_clause(tokens: &[Token<'_>], i: usize) -> bool {
     tokens[i].is("FORMAT") && named && !used_as_name
 }
 
-/// `sql` before the clauses that must stay last, and those clauses.
+/// `sql` before the clauses that must stay last, and those clauses. A clause
+/// with another `SELECT` joined after it is not the last, and is left.
 pub(crate) fn split_closing_clauses(sql: &str, dialect: Dialect) -> (&str, &str) {
     let tokens = tokens(sql, dialect);
-    let start = (0..tokens.len())
+    let joined =
+        |t: &Token<'_>| t.depth == 0 && ["UNION", "EXCEPT", "INTERSECT"].iter().any(|op| t.is(op));
+    let from = tokens.iter().rposition(joined).map_or(0, |i| i + 1);
+    let start = (from..tokens.len())
         .find(|&i| tokens[i].depth == 0 && starts_closing_clause(&tokens, i, dialect));
     match start {
         Some(i) => (sql[..tokens[i].start].trim_end(), &sql[tokens[i].start..]),
@@ -243,6 +294,7 @@ mod tests {
                 MySql,
                 "LOCK IN SHARE MODE",
             ),
+            ("SELECT x FROM t FOR JSON PATH", TSql, "FOR JSON PATH"),
             (
                 "SELECT [a)b] FROM t OPTION (MAXDOP 1)",
                 TSql,
@@ -259,6 +311,10 @@ mod tests {
         for (sql, dialect) in [
             ("SELECT settings FROM t WHERE settings = 1", ClickHouse),
             ("SELECT format FROM format f", ClickHouse),
+            ("SELECT x FROM t ORDER BY format DESC", ClickHouse),
+            ("SELECT 1 SETTINGS a = 1 UNION ALL SELECT 2", ClickHouse),
+            ("SELECT x FROM t ORDER BY format ASC", ClickHouse),
+            ("SELECT x FROM t FOR UPDATE", TSql),
             ("SELECT a AS format FROM t", ClickHouse),
             ("SELECT formatDateTime(d, '%Y') FROM t", ClickHouse),
             ("SELECT (SELECT 1 SETTINGS a = 1) x", ClickHouse),

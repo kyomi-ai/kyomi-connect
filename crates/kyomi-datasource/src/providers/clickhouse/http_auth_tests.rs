@@ -49,7 +49,7 @@ async fn every_http_path_authenticates_without_url_credentials() {
     authenticated_response(
         &server,
         stream_settings::SETTINGS_QUERY,
-        "output_format_json_quote_denormals\t0\t0\n",
+        "output_format_json_quote_denormals=0=0\n",
         PASSWORD,
     )
     .await;
