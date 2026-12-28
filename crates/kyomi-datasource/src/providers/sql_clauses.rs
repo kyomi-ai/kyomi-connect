@@ -175,6 +175,14 @@ fn quoted(rest: &str, close: char, backslash: bool) -> usize {
 
 /// Whether the clause that must stay last begins at `tokens[i]`.
 fn starts_closing_clause(tokens: &[Token<'_>], i: usize, dialect: Dialect) -> bool {
+    #[cfg(any(feature = "clickhouse", test))]
+    if dialect == Dialect::ClickHouse {
+        // `settings` and `format` may also name a column or a table.
+        return tokens[i].is("SETTINGS")
+            && tokens.get(i + 1).is_some_and(Token::is_word)
+            && tokens.get(i + 2).is_some_and(|t| t.is("="))
+            || is_format_clause(tokens, i);
+    }
     // The words each clause opens with.
     let clauses: &[&[&str]] = match dialect {
         #[cfg(any(
@@ -188,13 +196,7 @@ fn starts_closing_clause(tokens: &[Token<'_>], i: usize, dialect: Dialect) -> bo
         #[cfg(any(feature = "snowflake", test))]
         Dialect::Snowflake => &[&["FOR", "UPDATE"]],
         #[cfg(any(feature = "clickhouse", test))]
-        Dialect::ClickHouse => {
-            // `settings` and `format` may also name a column or a table.
-            return tokens[i].is("SETTINGS")
-                && tokens.get(i + 1).is_some_and(Token::is_word)
-                && tokens.get(i + 2).is_some_and(|t| t.is("="))
-                || is_format_clause(tokens, i);
-        }
+        Dialect::ClickHouse => &[],
         #[cfg(any(feature = "mysql", test))]
         Dialect::MySql => &[
             &["FOR", "UPDATE"],
