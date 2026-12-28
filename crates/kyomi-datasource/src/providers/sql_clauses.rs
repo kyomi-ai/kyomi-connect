@@ -358,6 +358,15 @@ pub(crate) fn split_closing_clauses(sql: &str, dialect: Dialect) -> (&str, &str)
     }
 }
 
+/// `sql` with `window`, a `LIMIT` or `OFFSET`, written after it, or before the
+/// clauses that must stay last.
+pub(crate) fn with_window(sql: &str, window: &str, dialect: Dialect) -> String {
+    match split_closing_clauses(sql, dialect) {
+        (_, "") => format!("{sql} {window}"),
+        (head, tail) => format!("{head}\n{window}\n{tail}"),
+    }
+}
+
 /// Whether a `LIMIT` in `sql` bounds the whole of its result: it is not inside
 /// brackets or a comment, and no `SELECT` is joined to another.
 #[cfg(feature = "clickhouse")]

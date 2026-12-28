@@ -631,7 +631,9 @@ impl DatasourceProvider for ClickHouseProvider {
             .await;
         };
         tokio::spawn(async move {
-            // A dropped reader ends the requests, answered or not.
+            // A dropped reader ends the requests, answered or not. That closes
+            // the connection, and the server ends a query when it next fails to
+            // write to it.
             tokio::select! {
                 () = run => {}
                 () = consumer.closed() => {}

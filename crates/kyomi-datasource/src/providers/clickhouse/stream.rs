@@ -141,12 +141,7 @@ pub(super) async fn forward(
         return;
     }
 
-    tokio::select! {
-        () = receive(response, chunks, &stalled) => {}
-        // Dropping the response closes the connection, and the server ends a
-        // query when it next fails to write to it.
-        () = closed.closed() => {}
-    }
+    receive(response, chunks, &stalled).await;
 
     // The parser says when it is done; a panic drops the sender without that.
     if parser.await.is_err() {

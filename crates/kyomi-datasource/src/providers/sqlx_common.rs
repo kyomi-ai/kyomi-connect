@@ -31,7 +31,7 @@ use arrow::datatypes::Schema;
 use arrow::ipc::writer::StreamWriter;
 use kyomi_connect_protocol::ArrowStreamEvent;
 
-use super::sql_clauses::{Dialect, split_closing_clauses};
+use super::sql_clauses::{Dialect, with_window};
 
 // ---------------------------------------------------------------------------
 // prepare_query — shared SQL normalisation + pagination
@@ -69,10 +69,7 @@ pub(crate) fn prepare_query(
 
     let paginated_sql = if is_select && !sql_upper.contains("LIMIT") {
         let pagination = format!("LIMIT {effective_limit} OFFSET {effective_offset}");
-        match split_closing_clauses(sql_stripped, dialect) {
-            (_, "") => format!("{sql_stripped} {pagination}"),
-            (head, tail) => format!("{head}\n{pagination}\n{tail}"),
-        }
+        with_window(sql_stripped, &pagination, dialect)
     } else {
         sql_stripped.to_string()
     };

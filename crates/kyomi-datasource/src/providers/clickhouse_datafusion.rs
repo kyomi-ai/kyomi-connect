@@ -46,7 +46,7 @@ use crate::provider::{
 };
 use crate::{DATASOURCE_TIMEOUT_CONNECT, DATASOURCE_TIMEOUT_QUERY};
 
-use super::sql_clauses::{Dialect, split_closing_clauses};
+use super::sql_clauses::{Dialect, with_window};
 use crate::net_policy::NetworkPolicy;
 #[cfg(feature = "ssh")]
 use crate::ssh_tunnel::{SshTunnel, SshTunnelConfig};
@@ -506,10 +506,7 @@ fn paginated(sql: &str, limit: Option<u32>, offset: Option<u32>) -> String {
     if window.is_empty() {
         return sql.to_string();
     }
-    match split_closing_clauses(sql, Dialect::ClickHouse) {
-        (_, "") => format!("{sql} {window}"),
-        (head, tail) => format!("{head}\n{window}\n{tail}"),
-    }
+    with_window(sql, &window, Dialect::ClickHouse)
 }
 
 #[cfg(test)]
