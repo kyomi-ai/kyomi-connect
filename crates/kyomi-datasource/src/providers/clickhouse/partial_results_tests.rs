@@ -96,6 +96,14 @@ async fn empty_result_keeps_its_columns() {
         .mount(&server)
         .await;
     Mock::given(method("POST"))
+        .and(body_string_contains("http_send_timeout"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("output_format_json_quote_denormals\t0\t0\n"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
         .and(body_string_contains("system.settings"))
         .respond_with(ResponseTemplate::new(200).set_body_string("0"))
         .mount(&server)
