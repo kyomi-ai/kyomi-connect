@@ -19,7 +19,7 @@ pub(crate) enum Dialect {
     #[cfg(any(feature = "snowflake", test))]
     Snowflake,
     /// `SETTINGS` and `FORMAT`.
-    #[cfg(any(feature = "clickhouse", test))]
+    #[cfg(any(feature = "clickhouse", feature = "datafusion-providers", test))]
     ClickHouse,
     /// `FOR UPDATE`, `FOR SHARE` and `LOCK IN SHARE MODE`.
     #[cfg(any(feature = "mysql", test))]
@@ -42,7 +42,7 @@ impl Token<'_> {
         self.text.eq_ignore_ascii_case(word)
     }
 
-    #[cfg(any(feature = "clickhouse", test))]
+    #[cfg(any(feature = "clickhouse", feature = "datafusion-providers", test))]
     fn is_word(&self) -> bool {
         self.text
             .starts_with(|c: char| c.is_alphabetic() || c == '_')
@@ -82,7 +82,7 @@ impl Dialect {
                 line_comment: |rest| rest.starts_with("--") || rest.starts_with("//"),
                 ..standard
             },
-            #[cfg(any(feature = "clickhouse", test))]
+            #[cfg(any(feature = "clickhouse", feature = "datafusion-providers", test))]
             Self::ClickHouse => Lexis {
                 backslash_escapes: true,
                 line_comment: |rest| {
@@ -175,7 +175,7 @@ fn quoted(rest: &str, close: char, backslash: bool) -> usize {
 
 /// Whether the clause that must stay last begins at `tokens[i]`.
 fn starts_closing_clause(tokens: &[Token<'_>], i: usize, dialect: Dialect) -> bool {
-    #[cfg(any(feature = "clickhouse", test))]
+    #[cfg(any(feature = "clickhouse", feature = "datafusion-providers", test))]
     if dialect == Dialect::ClickHouse {
         // `settings` and `format` may also name a column or a table.
         return tokens[i].is("SETTINGS")
@@ -195,7 +195,7 @@ fn starts_closing_clause(tokens: &[Token<'_>], i: usize, dialect: Dialect) -> bo
         Dialect::Other => &[],
         #[cfg(any(feature = "snowflake", test))]
         Dialect::Snowflake => &[&["FOR", "UPDATE"]],
-        #[cfg(any(feature = "clickhouse", test))]
+        #[cfg(any(feature = "clickhouse", feature = "datafusion-providers", test))]
         Dialect::ClickHouse => &[],
         #[cfg(any(feature = "mysql", test))]
         Dialect::MySql => &[
@@ -216,7 +216,7 @@ fn starts_closing_clause(tokens: &[Token<'_>], i: usize, dialect: Dialect) -> bo
 
 /// Whether ClickHouse has an output format of this name. The list is
 /// `system.formats` of ClickHouse 26.12, whose names are read in any case.
-#[cfg(any(feature = "clickhouse", test))]
+#[cfg(any(feature = "clickhouse", feature = "datafusion-providers", test))]
 fn is_format_name(name: &str) -> bool {
     const FORMATS: &[&str] = &[
         "arrow",
@@ -330,7 +330,7 @@ fn is_format_name(name: &str) -> bool {
 }
 
 /// `FORMAT name`, last or followed by `SETTINGS`.
-#[cfg(any(feature = "clickhouse", test))]
+#[cfg(any(feature = "clickhouse", feature = "datafusion-providers", test))]
 fn is_format_clause(tokens: &[Token<'_>], i: usize) -> bool {
     let named = tokens
         .get(i + 1)

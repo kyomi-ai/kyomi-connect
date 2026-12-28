@@ -30,6 +30,7 @@ pub(crate) mod sqlx_common;
     feature = "bigquery",
     feature = "sqlserver",
     feature = "synapse",
+    feature = "datafusion-providers",
 ))]
 pub(crate) mod sql_clauses;
 

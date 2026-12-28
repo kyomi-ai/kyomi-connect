@@ -46,6 +46,7 @@ use crate::provider::{
 };
 use crate::{DATASOURCE_TIMEOUT_CONNECT, DATASOURCE_TIMEOUT_QUERY};
 
+use super::sql_clauses::{Dialect, split_closing_clauses};
 use crate::net_policy::NetworkPolicy;
 #[cfg(feature = "ssh")]
 use crate::ssh_tunnel::{SshTunnel, SshTunnelConfig};
@@ -336,13 +337,7 @@ impl DatasourceProvider for DataFusionClickHouseProvider {
     ) -> kyomi_connect_protocol::Result<QueryResult> {
         let start = Instant::now();
 
-        // Apply LIMIT/OFFSET if provided. ClickHouse supports LIMIT N OFFSET M.
-        let sql_with_pagination = match (limit, offset) {
-            (Some(l), Some(o)) => format!("{sql} LIMIT {l} OFFSET {o}"),
-            (Some(l), None) => format!("{sql} LIMIT {l}"),
-            (None, Some(o)) => format!("{sql} OFFSET {o}"),
-            (None, None) => sql.to_string(),
-        };
+        let sql_with_pagination = paginated(sql, limit, offset);
 
         let batches = self.query_arrow(&sql_with_pagination).await?;
         let batch = Self::combine_batches(batches)?;
@@ -497,11 +492,48 @@ where
     )
 }
 
+/// `sql` with the caller's `LIMIT` and `OFFSET`, written before any clause
+/// that must stay last.
+fn paginated(sql: &str, limit: Option<u32>, offset: Option<u32>) -> String {
+    let window = [
+        limit.map(|l| format!("LIMIT {l}")),
+        offset.map(|o| format!("OFFSET {o}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    if window.is_empty() {
+        return sql.to_string();
+    }
+    match split_closing_clauses(sql, Dialect::ClickHouse) {
+        (_, "") => format!("{sql} {window}"),
+        (head, tail) => format!("{head}\n{window}\n{tail}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema};
     use std::sync::Arc;
+
+    #[test]
+    fn pagination_goes_before_closing_clauses() {
+        assert_eq!(
+            paginated("SELECT 1 SETTINGS max_threads = 1", Some(10), Some(5)),
+            "SELECT 1\nLIMIT 10 OFFSET 5\nSETTINGS max_threads = 1"
+        );
+        assert_eq!(
+            paginated("SELECT 1 FORMAT TSV", None, Some(5)),
+            "SELECT 1\nOFFSET 5\nFORMAT TSV"
+        );
+        assert_eq!(paginated("SELECT 1", Some(10), None), "SELECT 1 LIMIT 10");
+        assert_eq!(
+            paginated("SELECT 1 FORMAT TSV", None, None),
+            "SELECT 1 FORMAT TSV"
+        );
+    }
 
     #[test]
     fn schema_to_columns_maps_types() {
