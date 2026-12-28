@@ -224,6 +224,20 @@ where
     Ok(columns_of(sqlx::Statement::columns(&statement)))
 }
 
+/// The query a row stream runs, and how to report it.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+pub(crate) struct StreamQuery {
+    pub(crate) sql: String,
+    /// Pre-computed total count, if there is one.
+    pub(crate) total_rows: Option<i64>,
+    /// Rows per batch event.
+    pub(crate) chunk_size: usize,
+    /// Timer started before the query began.
+    pub(crate) start: Instant,
+    /// How an empty result gets its columns.
+    pub(crate) describe: Describe,
+}
+
 /// Drive a sqlx row stream through the Arrow Schema -> Batch* -> Complete
 /// event protocol.
 ///
@@ -235,11 +249,7 @@ where
 /// The caller supplies:
 /// - `tx` — sender half of the mpsc channel
 /// - `pool` — the pool to run the query on
-/// - `sql` — the query
-/// - `total_rows` — pre-computed total count (or None)
-/// - `chunk_size` — rows per batch event
-/// - `start` — timer started before the query began
-/// - `describe` — how an empty result gets its columns
+/// - `query` — the SQL and how to report it, see [`StreamQuery`]
 /// - `columns_of` — the column metadata of a row or a statement
 /// - `convert_row_arrow` — closure: `(&R, &[ColumnInfo], &mut ArrowResultBuilder)`
 ///   that appends column values and calls `builder.finish_row()`
@@ -247,11 +257,7 @@ where
 pub(crate) async fn drive_sqlx_stream_arrow<DB, FR>(
     tx: tokio::sync::mpsc::Sender<kyomi_connect_protocol::Result<ArrowStreamEvent>>,
     pool: sqlx::Pool<DB>,
-    sql: String,
-    total_rows: Option<i64>,
-    chunk_size: usize,
-    start: Instant,
-    describe: Describe,
+    query: StreamQuery,
     columns_of: fn(&[DB::Column]) -> Vec<ColumnInfo>,
     convert_row_arrow: FR,
 ) where
@@ -260,6 +266,13 @@ pub(crate) async fn drive_sqlx_stream_arrow<DB, FR>(
     for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
     FR: Fn(&DB::Row, &[ColumnInfo], &mut ArrowResultBuilder),
 {
+    let StreamQuery {
+        sql,
+        total_rows,
+        chunk_size,
+        start,
+        describe,
+    } = query;
     let mut conn = match tokio::time::timeout(crate::DATASOURCE_TIMEOUT_QUERY, pool.acquire()).await
     {
         Ok(Ok(conn)) => conn,

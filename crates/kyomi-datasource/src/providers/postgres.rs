@@ -268,7 +268,7 @@ impl DatasourceProvider for PostgresProvider {
             crate::DATASOURCE_TIMEOUT_QUERY,
             super::sqlx_common::fetch_all_with_columns(
                 &self.pool,
-                &paginated_sql,
+                paginated_sql,
                 super::sqlx_common::Describe::Prepared,
                 pg_columns,
             ),
@@ -405,11 +405,13 @@ impl DatasourceProvider for PostgresProvider {
             super::sqlx_common::drive_sqlx_stream_arrow(
                 tx,
                 pool,
-                paginated_sql,
-                total_rows,
-                chunk_size,
-                start,
-                super::sqlx_common::Describe::Prepared,
+                super::sqlx_common::StreamQuery {
+                    sql: paginated_sql,
+                    total_rows,
+                    chunk_size,
+                    start,
+                    describe: super::sqlx_common::Describe::Prepared,
+                },
                 pg_columns,
                 |row: &sqlx::postgres::PgRow,
                  columns: &[ColumnInfo],

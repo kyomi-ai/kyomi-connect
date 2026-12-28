@@ -394,11 +394,13 @@ impl DatasourceProvider for RedshiftProvider {
             sqlx_common::drive_sqlx_stream_arrow(
                 tx,
                 pool,
-                paginated_sql,
-                total_rows,
-                chunk_size,
-                start,
-                sqlx_common::Describe::Prepared,
+                sqlx_common::StreamQuery {
+                    sql: paginated_sql,
+                    total_rows,
+                    chunk_size,
+                    start,
+                    describe: sqlx_common::Describe::Prepared,
+                },
                 pg_columns,
                 |row: &sqlx::postgres::PgRow,
                  columns: &[ColumnInfo],
