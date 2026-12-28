@@ -108,7 +108,11 @@ fn paginate(sql: &str, limit: u32, offset: u32) -> String {
             } else {
                 " ORDER BY (SELECT NULL)"
             };
-            format!("{head}\n{order} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY\n{clauses}")
+            let ordered = format!("{head}\n{order}");
+            format!(
+                "{}\n{clauses}",
+                apply_tsql_pagination(&ordered, limit, offset)
+            )
         }
         (head, option) => format!(
             "{}\n{option}",

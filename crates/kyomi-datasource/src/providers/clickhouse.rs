@@ -227,7 +227,8 @@ impl ClickHouseProvider {
                     let body = resp.text().await.unwrap_or_default();
                     // A profile's `offset` leaves the row out; the header is
                     // there all the same.
-                    match body.trim() {
+                    // With `extremes`, more rows follow the first.
+                    match body.lines().next().unwrap_or_default().trim() {
                         "" => header,
                         zone => zone == "UTC",
                     }

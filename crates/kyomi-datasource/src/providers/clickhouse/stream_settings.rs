@@ -18,7 +18,6 @@ use super::ResultFormat;
 /// Sent with every request of a streamed query, this one included.
 const NO_PROFILE_WINDOW: &str = "&limit=0&offset=0";
 
-///
 /// One row, so that a profile's cap on result rows does not refuse it.
 pub(super) const SETTINGS_QUERY: &str = "SELECT arrayStringConcat(groupArray(concat(name, '=', value, \
      '=', toString(readonly))), ';') FROM system.settings WHERE name IN ('output_format_json_quote_denormals', 'http_send_timeout', \
