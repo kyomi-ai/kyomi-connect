@@ -6,8 +6,11 @@
 /// Whose quoting, comments and closing clauses to read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Dialect {
-    /// PostgreSQL, Redshift and Snowflake: no clause is moved.
+    /// PostgreSQL and Redshift: no clause is moved.
     Other,
+    /// `FOR UPDATE`, which Snowflake documents as the last clause.
+    #[cfg(any(feature = "snowflake", test))]
+    Snowflake,
     /// `SETTINGS` and `FORMAT`.
     #[cfg(any(feature = "clickhouse", test))]
     ClickHouse,
@@ -42,6 +45,8 @@ impl Token<'_> {
 struct Lexis {
     backslash_escapes: bool,
     bracket_names: bool,
+    /// `$$ … $$` is a string.
+    dollar_strings: bool,
     line_comment: fn(&str) -> bool,
 }
 
@@ -50,10 +55,18 @@ impl Dialect {
         let standard = Lexis {
             backslash_escapes: false,
             bracket_names: false,
+            dollar_strings: false,
             line_comment: |rest| rest.starts_with("--"),
         };
         match self {
             Self::Other => standard,
+            #[cfg(any(feature = "snowflake", test))]
+            Self::Snowflake => Lexis {
+                backslash_escapes: true,
+                dollar_strings: true,
+                line_comment: |rest| rest.starts_with("--") || rest.starts_with("//"),
+                ..standard
+            },
             #[cfg(any(feature = "clickhouse", test))]
             Self::ClickHouse => Lexis {
                 backslash_escapes: true,
@@ -104,6 +117,9 @@ fn tokens(sql: &str, dialect: Dialect) -> Vec<Token<'_>> {
             continue;
         }
         let length = match c {
+            '$' if lexis.dollar_strings && rest.starts_with("$$") => {
+                rest[2..].find("$$").map_or(rest.len(), |end| end + 4)
+            }
             '\'' | '"' | '`' => quoted(rest, c, lexis.backslash_escapes),
             '[' if lexis.bracket_names => quoted(rest, ']', false),
             c if c.is_alphanumeric() || c == '_' => rest
@@ -149,6 +165,8 @@ fn starts_closing_clause(tokens: &[Token<'_>], i: usize, dialect: Dialect) -> bo
     let token = &tokens[i];
     match dialect {
         Dialect::Other => false,
+        #[cfg(any(feature = "snowflake", test))]
+        Dialect::Snowflake => token.is("FOR") && next_is(1, "UPDATE"),
         #[cfg(any(feature = "clickhouse", test))]
         Dialect::ClickHouse => {
             // `settings` and `format` may also name a column or a table.
@@ -342,7 +360,7 @@ mod tests {
 
     #[test]
     fn closing_clauses_are_found() {
-        use Dialect::{ClickHouse, MySql, TSql};
+        use Dialect::{ClickHouse, MySql, Snowflake, TSql};
         for (sql, dialect, expected) in [
             ("SELECT 1 SETTINGS a = 1", ClickHouse, "SETTINGS a = 1"),
             ("SELECT 1 format JSON", ClickHouse, "format JSON"),
@@ -359,6 +377,11 @@ mod tests {
                 "SETTINGS a = 1",
             ),
             ("SELECT x FROM t FOR UPDATE", MySql, "FOR UPDATE"),
+            (
+                "SELECT x FROM t FOR UPDATE WAIT 60",
+                Snowflake,
+                "FOR UPDATE WAIT 60",
+            ),
             (
                 "SELECT x FROM t for share nowait",
                 MySql,
@@ -382,7 +405,7 @@ mod tests {
 
     #[test]
     fn words_that_are_not_closing_clauses_are_left() {
-        use Dialect::{ClickHouse, MySql, Other, TSql};
+        use Dialect::{ClickHouse, MySql, Other, Snowflake, TSql};
         for (sql, dialect) in [
             ("SELECT settings FROM t WHERE settings = 1", ClickHouse),
             ("SELECT format FROM format f", ClickHouse),
@@ -396,6 +419,7 @@ mod tests {
             ("SELECT 'FOR UPDATE' /* FOR UPDATE */ # FOR UPDATE", MySql),
             ("SELECT \"OPTION (\" FROM t", TSql),
             ("SELECT 1 FOR UPDATE", Other),
+            ("SELECT $$ FOR UPDATE $$ // FOR UPDATE", Snowflake),
         ] {
             assert_eq!(tail(sql, dialect), "", "{sql}");
         }

@@ -263,3 +263,34 @@ async fn empty_result_keeps_its_columns() {
     )
     .await;
 }
+
+/// Snowflake takes `FOR UPDATE` only as the last clause.
+#[tokio::test]
+async fn the_row_limit_is_written_before_for_update() {
+    for clause in ["FOR UPDATE", "FOR UPDATE NOWAIT", "FOR UPDATE WAIT 60"] {
+        let server = server(
+            two_partitions(),
+            Some(gzip_response(gzipped(&second_partition()))),
+        )
+        .await;
+
+        provider(&server)
+            .execute_query(
+                &format!("SELECT n FROM t {clause}"),
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let sent: serde_json::Value = server.received_requests().await.unwrap()[0]
+            .body_json()
+            .unwrap();
+        assert_eq!(
+            sent["statement"],
+            format!("SELECT n FROM t\nLIMIT 1000 OFFSET 0\n{clause}")
+        );
+    }
+}

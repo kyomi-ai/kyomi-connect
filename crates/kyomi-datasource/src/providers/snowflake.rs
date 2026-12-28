@@ -599,7 +599,7 @@ impl DatasourceProvider for SnowflakeProvider {
             sql,
             limit,
             offset,
-            super::sql_clauses::Dialect::Other,
+            super::sql_clauses::Dialect::Snowflake,
         );
 
         // Get total count if requested
