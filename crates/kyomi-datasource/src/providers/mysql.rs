@@ -259,12 +259,17 @@ impl DatasourceProvider for MySqlProvider {
         // Execute with timeout
         let query_result = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_QUERY,
-            sqlx::query(sqlx::AssertSqlSafe(paginated_sql.as_str())).fetch_all(&self.pool),
+            super::sqlx_common::fetch_all_with_columns(
+                &self.pool,
+                paginated_sql,
+                super::sqlx_common::Describe::Afresh,
+                mysql_columns,
+            ),
         )
         .await;
 
-        let rows_result = match query_result {
-            Ok(Ok(rows)) => rows,
+        let (rows_result, columns) = match query_result {
+            Ok(Ok(fetched)) => fetched,
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "MySQL query error");
                 return Ok(QueryResult {
@@ -295,20 +300,6 @@ impl DatasourceProvider for MySqlProvider {
                     job_id: None,
                 });
             }
-        };
-
-        // Extract column info
-        let columns = if let Some(first_row) = rows_result.first() {
-            first_row
-                .columns()
-                .iter()
-                .map(|col| ColumnInfo {
-                    name: col.name().to_string(),
-                    col_type: column_type(col.type_info()),
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
         };
 
         // Build Arrow RecordBatch (the sole data path — JSON rows are not populated).
@@ -403,22 +394,17 @@ impl DatasourceProvider for MySqlProvider {
         let (tx, stream) = super::sqlx_common::make_arrow_stream_channel();
 
         tokio::spawn(async move {
-            let row_stream = sqlx::query(sqlx::AssertSqlSafe(paginated_sql)).fetch(&pool);
             super::sqlx_common::drive_sqlx_stream_arrow(
                 tx,
-                row_stream,
-                total_rows,
-                chunk_size,
-                start,
-                |row: &sqlx::mysql::MySqlRow| {
-                    row.columns()
-                        .iter()
-                        .map(|col| ColumnInfo {
-                            name: col.name().to_string(),
-                            col_type: column_type(col.type_info()),
-                        })
-                        .collect()
+                pool,
+                super::sqlx_common::StreamQuery {
+                    sql: paginated_sql,
+                    total_rows,
+                    chunk_size,
+                    start,
+                    describe: super::sqlx_common::Describe::Afresh,
                 },
+                mysql_columns,
                 |row: &sqlx::mysql::MySqlRow,
                  columns: &[ColumnInfo],
                  builder: &mut crate::arrow_builder::ArrowResultBuilder| {
@@ -574,6 +560,17 @@ async fn get_total_count(pool: &MySqlPool, sql: &str) -> Option<i64> {
             None
         }
     }
+}
+
+/// Column metadata of a MySQL row or statement.
+fn mysql_columns(columns: &[sqlx::mysql::MySqlColumn]) -> Vec<ColumnInfo> {
+    columns
+        .iter()
+        .map(|col| ColumnInfo {
+            name: col.name().to_string(),
+            col_type: column_type(col.type_info()),
+        })
+        .collect()
 }
 
 /// The column type of a MySQL column.

@@ -2,14 +2,19 @@
 //! for an ordinary user and for a read-only one (`readonly = 1`), who may not
 //! change settings.
 //!
-//! Run with: `cargo test -p kyomi-datasource --test value_types_clickhouse -- --ignored`.
+//! Run with: `cargo test -p kyomi-datasource --test value_types_clickhouse -- --ignored`,
+//! and again with `--features datafusion-providers`, which builds the provider
+//! that runs through DataFusion.
 //! Both users and the port are overridable with `KYOMI_TEST_CLICKHOUSE_PORT`,
 //! `..._USER`, `..._PASSWORD`, `..._RO_USER` and `..._RO_PASSWORD`.
 
+#[path = "value_support/shape.rs"]
+mod shape_support;
 mod value_support;
 
 use kyomi_datasource::provider::DatasourceProvider;
 use serde_json::json;
+use shape_support::assert_empty_keeps_columns;
 use value_support::{env_or, provider, read};
 
 async fn clickhouse(user: &str, password: &str) -> Box<dyn DatasourceProvider> {
@@ -128,4 +133,20 @@ async fn an_aggregation_state_fails_naming_the_column() {
         .await
         .unwrap_err();
     assert!(error.contains("column \"v\""), "{error}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn an_empty_result_keeps_its_columns() {
+    let db = clickhouse(
+        &env_or("KYOMI_TEST_CLICKHOUSE_USER", "test_user"),
+        &env_or("KYOMI_TEST_CLICKHOUSE_PASSWORD", "test_password"),
+    )
+    .await;
+    let columns = "toUInt64(1) AS id, 'a' AS team, true AS paid, 2.5 AS ratio, \
+         toDate('2026-01-02') AS day, toDateTime('2026-01-02 03:04:05') AS at, \
+         [1, 2] AS tags, CAST(NULL, 'Nullable(String)') AS note";
+    let full = format!("SELECT {columns}");
+    let empty = format!("SELECT {columns} WHERE 0");
+    assert_empty_keeps_columns(db.as_ref(), &full, &empty).await;
 }

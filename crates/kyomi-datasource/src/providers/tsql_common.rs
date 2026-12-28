@@ -410,7 +410,7 @@ pub(crate) async fn execute_tds_stream_arrow(
         // row collection) inside a single async block while the guard is live,
         // then return the owned Vec<Row> and let the guard drop at the end of
         // that block.
-        let rows_result: Result<Vec<tiberius::Row>, String> = async {
+        let fetched: Result<FirstResult, String> = async {
             let mut guard = client.lock().await;
 
             let query_result = tokio::time::timeout(
@@ -430,34 +430,19 @@ pub(crate) async fn execute_tds_stream_arrow(
                 }
             };
 
-            query_stream
-                .into_first_result()
+            read_first_result(query_stream)
                 .await
                 .map_err(|e| format!("{provider_name} result collection error: {e}"))
             // `guard` drops here, releasing the mutex
         }
         .await;
 
-        let rows_result = match rows_result {
-            Ok(rows) => rows,
+        let (columns, rows_result) = match fetched {
+            Ok(fetched) => fetched,
             Err(msg) => {
                 let _ = tx.send(Err(Error::Internal(msg))).await;
                 return;
             }
-        };
-
-        // Build column metadata from the first row
-        let columns: Vec<ColumnInfo> = if let Some(first_row) = rows_result.first() {
-            first_row
-                .columns()
-                .iter()
-                .map(|col| ColumnInfo {
-                    name: col.name().to_string(),
-                    col_type: map_column_type(col.column_type()),
-                })
-                .collect()
-        } else {
-            Vec::new()
         };
 
         // Identify and strip the _row_num sentinel column added by ROW_NUMBER pagination
@@ -586,6 +571,25 @@ pub(crate) async fn execute_tds_stream_arrow(
     stream
 }
 
+/// A query's first result set: its columns, then its rows.
+type FirstResult = (Vec<crate::provider::ColumnInfo>, Vec<Row>);
+
+/// Read the first result set of `stream`. The columns come from the result
+/// set's metadata, which is there whether or not any row follows it.
+async fn read_first_result(mut stream: tiberius::QueryStream<'_>) -> tiberius::Result<FirstResult> {
+    let columns = stream
+        .columns()
+        .await?
+        .unwrap_or_default()
+        .iter()
+        .map(|col| crate::provider::ColumnInfo {
+            name: col.name().to_string(),
+            col_type: map_column_type(col.column_type()),
+        })
+        .collect();
+    Ok((columns, stream.into_first_result().await?))
+}
+
 /// Execute a query via the tiberius client and build a [`QueryResult`].
 ///
 /// This is the shared implementation for both SQL Server and Synapse providers.
@@ -679,8 +683,8 @@ pub(crate) async fn execute_tds_query(
     };
 
     // Collect rows from the first result set
-    let rows_result = match stream.into_first_result().await {
-        Ok(rows) => rows,
+    let (columns, rows_result) = match read_first_result(stream).await {
+        Ok(fetched) => fetched,
         Err(e) => {
             tracing::error!(error = %e, "{provider_name} result collection error");
             return Ok(QueryResult {
@@ -695,20 +699,6 @@ pub(crate) async fn execute_tds_query(
                 job_id: None,
             });
         }
-    };
-
-    // Build column metadata from the first row
-    let columns = if let Some(first_row) = rows_result.first() {
-        first_row
-            .columns()
-            .iter()
-            .map(|col| ColumnInfo {
-                name: col.name().to_string(),
-                col_type: map_column_type(col.column_type()),
-            })
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
     };
 
     // Filter out the _row_num column if we added it via ROW_NUMBER pagination

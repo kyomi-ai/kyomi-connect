@@ -20,6 +20,9 @@ use std::time::Instant;
 mod flaredb_values;
 
 use arrow::compute::concat_batches;
+use arrow::datatypes::Schema;
+use arrow::record_batch::RecordBatch;
+use arrow_flight::FlightInfo;
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use futures_util::TryStreamExt;
 use serde_json::Value;
@@ -121,6 +124,49 @@ impl FlareDbProvider {
     }
 }
 
+/// The schema the server gave for the statement.
+fn result_schema(flight_info: FlightInfo) -> Result<Schema, String> {
+    flight_info
+        .try_decode_schema()
+        .map_err(|e| format!("FlareDB result schema could not be read: {e}"))
+}
+
+fn column_infos(schema: &Schema) -> Vec<ColumnInfo> {
+    schema
+        .fields()
+        .iter()
+        .map(|f| ColumnInfo {
+            name: f.name().clone(),
+            col_type: map_arrow_type(f.data_type()),
+        })
+        .collect()
+}
+
+/// Send the Schema event. `false` means the stream is over.
+async fn send_schema(
+    tx: &tokio::sync::mpsc::Sender<
+        kyomi_connect_protocol::Result<kyomi_connect_protocol::ArrowStreamEvent>,
+    >,
+    schema: &Schema,
+) -> bool {
+    let columns = column_infos(schema);
+    let event = schema_to_ipc_bytes(schema)
+        .map(
+            |schema_ipc| kyomi_connect_protocol::ArrowStreamEvent::Schema {
+                schema_ipc,
+                columns,
+                total_rows: None,
+            },
+        )
+        .map_err(|e| {
+            kyomi_connect_protocol::Error::Internal(format!(
+                "Arrow schema serialization error: {e}"
+            ))
+        });
+    let ok = event.is_ok();
+    tx.send(event).await.is_ok() && ok
+}
+
 #[async_trait::async_trait]
 impl DatasourceProvider for FlareDbProvider {
     async fn test_connection(&self) -> kyomi_connect_protocol::Result<bool> {
@@ -195,7 +241,7 @@ impl DatasourceProvider for FlareDbProvider {
 
         let mut client = self.client();
 
-        let flight_info = match tokio::time::timeout(
+        let mut flight_info = match tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_QUERY,
             client.execute(paginated_sql.clone(), None),
         )
@@ -236,7 +282,7 @@ impl DatasourceProvider for FlareDbProvider {
         // Collect all RecordBatches from all Flight endpoints.
         let mut all_batches = Vec::new();
 
-        for endpoint in flight_info.endpoint {
+        for endpoint in std::mem::take(&mut flight_info.endpoint) {
             // The ticket is what fetches an endpoint's rows.
             let Some(ticket) = endpoint.ticket else {
                 return Ok(QueryResult::error(
@@ -301,8 +347,18 @@ impl DatasourceProvider for FlareDbProvider {
             all_batches.extend(batches);
         }
 
+        // A result with no rows has no batch, but the statement's answer still
+        // says what its columns are.
         if all_batches.is_empty() {
-            return Ok(QueryResult::success_empty());
+            let schema = match result_schema(flight_info) {
+                Ok(schema) => schema,
+                Err(reason) => return Ok(QueryResult::error(reason)),
+            };
+            // A statement such as `SET` has no columns at all.
+            if schema.fields().is_empty() {
+                return Ok(QueryResult::success_empty());
+            }
+            all_batches.push(RecordBatch::new_empty(std::sync::Arc::new(schema)));
         }
 
         let all_batches = match all_batches
@@ -316,14 +372,7 @@ impl DatasourceProvider for FlareDbProvider {
 
         // Build column metadata from the first batch's schema.
         let first_schema = all_batches[0].schema();
-        let columns: Vec<ColumnInfo> = first_schema
-            .fields()
-            .iter()
-            .map(|f| ColumnInfo {
-                name: f.name().clone(),
-                col_type: map_arrow_type(f.data_type()),
-            })
-            .collect();
+        let columns = column_infos(&first_schema);
 
         let total_rows: usize = all_batches.iter().map(|b| b.num_rows()).sum();
         let has_more = total_rows == effective_limit as usize;
@@ -391,7 +440,7 @@ impl DatasourceProvider for FlareDbProvider {
         tokio::spawn(async move {
             let mut client = FlightSqlServiceClient::new(channel);
 
-            let flight_info = match tokio::time::timeout(
+            let mut flight_info = match tokio::time::timeout(
                 crate::DATASOURCE_TIMEOUT_QUERY,
                 client.execute(sql, None),
             )
@@ -421,7 +470,7 @@ impl DatasourceProvider for FlareDbProvider {
             let mut chunk_index: u32 = 0;
             let mut total_rows_returned: u64 = 0;
 
-            for endpoint in flight_info.endpoint {
+            for endpoint in std::mem::take(&mut flight_info.endpoint) {
                 let Some(ticket) = endpoint.ticket else {
                     let _ = tx
                         .send(Err(kyomi_connect_protocol::Error::Internal(
@@ -486,37 +535,7 @@ impl DatasourceProvider for FlareDbProvider {
 
                     // Send Schema event on the very first batch.
                     if !schema_sent {
-                        let schema = batch.schema();
-                        let columns: Vec<ColumnInfo> = schema
-                            .fields()
-                            .iter()
-                            .map(|f| ColumnInfo {
-                                name: f.name().clone(),
-                                col_type: map_arrow_type(f.data_type()),
-                            })
-                            .collect();
-
-                        let schema_ipc = match schema_to_ipc_bytes(&schema) {
-                            Ok(bytes) => bytes,
-                            Err(e) => {
-                                let _ = tx
-                                    .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                        "Arrow schema serialization error: {e}"
-                                    ))))
-                                    .await;
-                                return;
-                            }
-                        };
-
-                        if tx
-                            .send(Ok(ArrowStreamEvent::Schema {
-                                schema_ipc,
-                                columns,
-                                total_rows: None,
-                            }))
-                            .await
-                            .is_err()
-                        {
+                        if !send_schema(&tx, &batch.schema()).await {
                             return;
                         }
                         schema_sent = true;
@@ -551,27 +570,30 @@ impl DatasourceProvider for FlareDbProvider {
                 }
             }
 
-            // If no batches were received (empty result), send an empty Schema.
+            // A result with no rows has no batch to take the schema from.
             if !schema_sent {
-                let empty_schema = std::sync::Arc::new(arrow::datatypes::Schema::empty());
-                let schema_ipc = match schema_to_ipc_bytes(&empty_schema) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
+                // A statement such as `SET` has no columns, so there is
+                // nothing to make displayable.
+                let schema = result_schema(flight_info).and_then(|schema| {
+                    let schema = std::sync::Arc::new(schema);
+                    if schema.fields().is_empty() {
+                        return Ok(schema);
+                    }
+                    flaredb_values::displayable(&RecordBatch::new_empty(schema))
+                        .map(|batch| batch.schema())
+                });
+                let schema = match schema {
+                    Ok(schema) => schema,
+                    Err(reason) => {
                         let _ = tx
-                            .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                "Arrow schema serialization error: {e}"
-                            ))))
+                            .send(Err(kyomi_connect_protocol::Error::Internal(reason)))
                             .await;
                         return;
                     }
                 };
-                let _ = tx
-                    .send(Ok(ArrowStreamEvent::Schema {
-                        schema_ipc,
-                        columns: Vec::new(),
-                        total_rows: None,
-                    }))
-                    .await;
+                if !send_schema(&tx, &schema).await {
+                    return;
+                }
             }
 
             let execution_time_ms = start.elapsed().as_millis() as i64;

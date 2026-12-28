@@ -250,3 +250,16 @@ async fn a_query_with_its_own_limit_returns_every_partition() {
         .unwrap();
     assert_eq!(result.record_batch.unwrap().num_rows(), 3);
 }
+
+/// Snowflake answers a query that matches nothing with `rowType` and an empty
+/// `data` array.
+#[tokio::test]
+async fn empty_result_keeps_its_columns() {
+    let server = server(statement(&[0], json!([])), None).await;
+    crate::providers::empty_result_support::assert_empty_keeps_columns(
+        &provider(&server),
+        "SELECT n FROM t WHERE false",
+        &["n"],
+    )
+    .await;
+}

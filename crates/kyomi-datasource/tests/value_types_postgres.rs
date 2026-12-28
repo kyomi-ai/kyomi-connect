@@ -7,11 +7,14 @@
 
 #[path = "value_support/execute.rs"]
 mod execute_support;
+#[path = "value_support/shape.rs"]
+mod shape_support;
 mod value_support;
 
 use execute_support::execute;
 use kyomi_datasource::provider::DatasourceProvider;
 use serde_json::json;
+use shape_support::assert_empty_keeps_columns;
 use tokio::sync::OnceCell;
 use value_support::{env_or, provider, read};
 
@@ -322,4 +325,38 @@ async fn a_multirange_fails_saying_what_to_do() {
         .unwrap_err();
     assert!(error.contains("multirange"), "{error}");
     assert!(error.contains("text"), "{error}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn an_empty_result_keeps_its_columns() {
+    let db = postgres().await;
+    for statement in [
+        "DROP TABLE IF EXISTS er_sales",
+        "CREATE TABLE er_sales (id int, total bigint, price numeric(10,2), ratio float8, \
+         paid boolean, team text, day date, at timestamp, at_tz timestamptz, \
+         opens time, tags text[], extra jsonb, ref uuid)",
+        "INSERT INTO er_sales VALUES (1, 2, 3.50, 4.5, true, 'a', '2026-01-02', \
+         '2026-01-02 03:04:05', '2026-01-02 03:04:05+00', '03:04:05', '{x}', '{}', \
+         'a3f1c2d4-0000-4000-8000-000000000001')",
+    ] {
+        execute(db.as_ref(), statement).await;
+    }
+    for (full, empty) in [
+        (
+            "SELECT * FROM er_sales",
+            "SELECT * FROM er_sales WHERE false",
+        ),
+        (
+            "SELECT team, count(*) AS orders, sum(total) AS total FROM er_sales GROUP BY team",
+            "SELECT team, count(*) AS orders, sum(total) AS total FROM er_sales \
+             WHERE false GROUP BY team",
+        ),
+        (
+            "WITH s AS (SELECT * FROM er_sales) SELECT id, team FROM s",
+            "WITH s AS (SELECT * FROM er_sales) SELECT id, team FROM s LIMIT 0",
+        ),
+    ] {
+        assert_empty_keeps_columns(db.as_ref(), full, empty).await;
+    }
 }

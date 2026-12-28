@@ -19,6 +19,8 @@ use crate::sqlx;
 use std::time::Instant;
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+use crate::sqlx::Row;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
 use futures_util::StreamExt;
 
 use crate::provider::ColumnInfo;
@@ -160,6 +162,82 @@ pub(crate) fn query_error_message(error: &sqlx::Error) -> String {
     }
 }
 
+/// How an empty result gets its columns from the statement.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Describe {
+    /// From the statement the query left prepared on its connection. For
+    /// PostgreSQL and Redshift, where a query whose columns have changed
+    /// fails and is prepared again.
+    Prepared,
+    /// From a new prepare. MySQL answers such a query with the new columns but
+    /// keeps the old ones on the prepared statement.
+    Afresh,
+}
+
+/// Run `sql` and return its rows with their columns.
+///
+/// A row carries its own column metadata. With no rows there is none to read,
+/// so it comes from the statement, as `describe` says.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+pub(crate) async fn fetch_all_with_columns<DB>(
+    pool: &sqlx::Pool<DB>,
+    sql: &str,
+    describe: Describe,
+    columns_of: fn(&[DB::Column]) -> Vec<ColumnInfo>,
+) -> Result<(Vec<DB::Row>, Vec<ColumnInfo>), sqlx::Error>
+where
+    DB: sqlx::Database + sqlx::HasStatementCache,
+    DB::Arguments: sqlx::IntoArguments<DB>,
+    for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
+{
+    let mut conn = pool.acquire().await?;
+    let rows = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.to_string()))
+        .fetch_all(&mut *conn)
+        .await?;
+    let columns = match rows.first() {
+        Some(row) => columns_of(row.columns()),
+        None => statement_columns(&mut conn, sql, describe, columns_of).await?,
+    };
+    Ok((rows, columns))
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+async fn statement_columns<DB>(
+    conn: &mut DB::Connection,
+    sql: &str,
+    describe: Describe,
+    columns_of: fn(&[DB::Column]) -> Vec<ColumnInfo>,
+) -> Result<Vec<ColumnInfo>, sqlx::Error>
+where
+    DB: sqlx::Database + sqlx::HasStatementCache,
+    for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
+{
+    if describe == Describe::Afresh {
+        sqlx::Connection::clear_cached_statements(&mut *conn).await?;
+    }
+    let statement = sqlx::Executor::prepare(
+        conn,
+        sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql.to_string())),
+    )
+    .await?;
+    Ok(columns_of(sqlx::Statement::columns(&statement)))
+}
+
+/// The query a row stream runs, and how to report it.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+pub(crate) struct StreamQuery {
+    pub(crate) sql: String,
+    /// Pre-computed total count, if there is one.
+    pub(crate) total_rows: Option<i64>,
+    /// Rows per batch event.
+    pub(crate) chunk_size: usize,
+    /// Timer started before the query began.
+    pub(crate) start: Instant,
+    /// How an empty result gets its columns.
+    pub(crate) describe: Describe,
+}
+
 /// Drive a sqlx row stream through the Arrow Schema -> Batch* -> Complete
 /// event protocol.
 ///
@@ -170,33 +248,41 @@ pub(crate) fn query_error_message(error: &sqlx::Error) -> String {
 ///
 /// The caller supplies:
 /// - `tx` — sender half of the mpsc channel
-/// - `row_stream` — an already-created sqlx row stream
-/// - `total_rows` — pre-computed total count (or None)
-/// - `chunk_size` — rows per batch event
-/// - `start` — timer started before the query began
-/// - `extract_columns` — closure: `&R -> Vec<ColumnInfo>` (called once on first row)
+/// - `pool` — the pool to run the query on
+/// - `query` — the SQL and how to report it, see [`StreamQuery`]
+/// - `columns_of` — the column metadata of a row or a statement
 /// - `convert_row_arrow` — closure: `(&R, &[ColumnInfo], &mut ArrowResultBuilder)`
 ///   that appends column values and calls `builder.finish_row()`
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
-pub(crate) async fn drive_sqlx_stream_arrow<R, S, FC, FR>(
+pub(crate) async fn drive_sqlx_stream_arrow<DB, FR>(
     tx: tokio::sync::mpsc::Sender<kyomi_connect_protocol::Result<ArrowStreamEvent>>,
-    row_stream: S,
-    total_rows: Option<i64>,
-    chunk_size: usize,
-    start: Instant,
-    extract_columns: FC,
+    pool: sqlx::Pool<DB>,
+    query: StreamQuery,
+    columns_of: fn(&[DB::Column]) -> Vec<ColumnInfo>,
     convert_row_arrow: FR,
 ) where
-    R: Send,
-    S: futures_util::Stream<Item = Result<R, sqlx::Error>> + Unpin,
-    FC: FnOnce(&R) -> Vec<ColumnInfo>,
-    FR: Fn(&R, &[ColumnInfo], &mut ArrowResultBuilder),
+    DB: sqlx::Database + sqlx::HasStatementCache,
+    DB::Arguments: sqlx::IntoArguments<DB>,
+    for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
+    FR: Fn(&DB::Row, &[ColumnInfo], &mut ArrowResultBuilder),
 {
-    let mut row_stream = std::pin::pin!(row_stream);
+    let StreamQuery {
+        sql,
+        total_rows,
+        chunk_size,
+        start,
+        describe,
+    } = query;
+    let mut conn = match tokio::time::timeout(crate::DATASOURCE_TIMEOUT_QUERY, pool.acquire()).await
+    {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => return send_query_error(&tx, &e).await,
+        Err(_) => return send_query_timeout(&tx).await,
+    };
+    let mut row_stream = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.clone())).fetch(&mut *conn);
 
     let mut columns: Vec<ColumnInfo> = Vec::new();
     let mut columns_ready = false;
-    let mut extract_columns = Some(extract_columns);
     let mut builder: Option<ArrowResultBuilder> = None;
     let mut chunk_index: u32 = 0;
     let mut total_rows_returned: u64 = 0;
@@ -206,62 +292,23 @@ pub(crate) async fn drive_sqlx_stream_arrow<R, S, FC, FR>(
 
         let row_item = match next {
             Ok(Some(Ok(row))) => Some(row),
-            Ok(Some(Err(e))) => {
-                let _ = tx
-                    .send(Err(Error::Internal(format!(
-                        "Query error: {}",
-                        query_error_message(&e)
-                    ))))
-                    .await;
-                return;
-            }
+            Ok(Some(Err(e))) => return send_query_error(&tx, &e).await,
             Ok(None) => None,
-            Err(_) => {
-                let _ = tx
-                    .send(Err(Error::Internal(format!(
-                        "Query timed out after {}s",
-                        crate::DATASOURCE_TIMEOUT_QUERY.as_secs()
-                    ))))
-                    .await;
-                return;
-            }
+            Err(_) => return send_query_timeout(&tx).await,
         };
 
         match row_item {
             Some(row) => {
                 // Extract column metadata from the first row and send Schema event
                 if !columns_ready {
-                    if let Some(extract) = extract_columns.take() {
-                        columns = extract(&row);
-                    }
+                    columns = columns_of(row.columns());
                     columns_ready = true;
 
-                    let arrow_builder = ArrowResultBuilder::new(&columns);
-                    let schema_ipc = match schema_to_ipc_bytes(arrow_builder.schema()) {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            let _ = tx
-                                .send(Err(Error::Internal(format!(
-                                    "Arrow schema serialization error: {e}"
-                                ))))
-                                .await;
-                            return;
-                        }
-                    };
-
-                    if tx
-                        .send(Ok(ArrowStreamEvent::Schema {
-                            schema_ipc,
-                            columns: columns.clone(),
-                            total_rows,
-                        }))
-                        .await
-                        .is_err()
-                    {
+                    if !send_schema(&tx, &columns, total_rows).await {
                         return;
                     }
 
-                    builder = Some(arrow_builder);
+                    builder = Some(ArrowResultBuilder::new(&columns));
                 }
 
                 // Convert row to Arrow values
@@ -301,33 +348,27 @@ pub(crate) async fn drive_sqlx_stream_arrow<R, S, FC, FR>(
                 }
             }
             None => {
-                // Stream exhausted -- emit schema if we never got any rows
+                // Stream exhausted. With no rows, the columns come from the
+                // statement, which needs the connection the stream borrows.
+                drop(row_stream);
                 if !columns_ready {
-                    let empty_builder = ArrowResultBuilder::new(&[]);
-                    let schema_ipc = match schema_to_ipc_bytes(empty_builder.schema()) {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            let _ = tx
-                                .send(Err(Error::Internal(format!(
-                                    "Arrow schema serialization error: {e}"
-                                ))))
-                                .await;
-                            return;
-                        }
+                    let described = tokio::time::timeout(
+                        crate::DATASOURCE_TIMEOUT_QUERY,
+                        statement_columns(&mut conn, &sql, describe, columns_of),
+                    )
+                    .await;
+                    let columns = match described {
+                        Ok(Ok(columns)) => columns,
+                        Ok(Err(e)) => return send_query_error(&tx, &e).await,
+                        Err(_) => return send_query_timeout(&tx).await,
                     };
-
-                    if tx
-                        .send(Ok(ArrowStreamEvent::Schema {
-                            schema_ipc,
-                            columns: Vec::new(),
-                            total_rows,
-                        }))
-                        .await
-                        .is_err()
-                    {
+                    if !send_schema(&tx, &columns, total_rows).await {
                         return;
                     }
                 }
+                // The database is done; a slow reader must not hold its
+                // connection.
+                drop(conn);
 
                 // Flush remaining rows
                 if let Some(remaining) = builder.take().filter(|b| b.row_count() > 0) {
@@ -369,6 +410,44 @@ pub(crate) async fn drive_sqlx_stream_arrow<R, S, FC, FR>(
             }
         }
     }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+type EventSender = tokio::sync::mpsc::Sender<kyomi_connect_protocol::Result<ArrowStreamEvent>>;
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+async fn send_query_error(tx: &EventSender, error: &sqlx::Error) {
+    let _ = tx
+        .send(Err(Error::Internal(format!(
+            "Query error: {}",
+            query_error_message(error)
+        ))))
+        .await;
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+async fn send_query_timeout(tx: &EventSender) {
+    let _ = tx
+        .send(Err(Error::Internal(format!(
+            "Query timed out after {}s",
+            crate::DATASOURCE_TIMEOUT_QUERY.as_secs()
+        ))))
+        .await;
+}
+
+/// Send the Schema event. `false` means the stream is over.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+async fn send_schema(tx: &EventSender, columns: &[ColumnInfo], total_rows: Option<i64>) -> bool {
+    let builder = ArrowResultBuilder::new(columns);
+    let event = schema_to_ipc_bytes(builder.schema())
+        .map(|schema_ipc| ArrowStreamEvent::Schema {
+            schema_ipc,
+            columns: columns.to_vec(),
+            total_rows,
+        })
+        .map_err(|e| Error::Internal(format!("Arrow schema serialization error: {e}")));
+    let ok = event.is_ok();
+    tx.send(event).await.is_ok() && ok
 }
 
 // ---------------------------------------------------------------------------

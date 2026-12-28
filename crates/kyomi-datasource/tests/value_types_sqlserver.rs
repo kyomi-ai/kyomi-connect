@@ -5,10 +5,13 @@
 //! (override `KYOMI_TEST_SQLSERVER_PORT`, `..._USER`, `..._PASSWORD` and
 //! `..._DATABASE`).
 
+#[path = "value_support/shape.rs"]
+mod shape_support;
 mod value_support;
 
 use kyomi_datasource::provider::DatasourceProvider;
 use serde_json::json;
+use shape_support::assert_empty_keeps_columns;
 use value_support::{env_or, provider, read};
 
 async fn sqlserver() -> Box<dyn DatasourceProvider> {
@@ -85,4 +88,18 @@ async fn every_column_type_shows_its_value() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+#[ignore]
+async fn an_empty_result_keeps_its_columns() {
+    let db = sqlserver().await;
+    let columns = "CAST(1 AS int) AS id, CAST(2 AS bigint) AS total, \
+         CAST(3.5 AS decimal(10,2)) AS price, CAST(1 AS bit) AS paid, N'a' AS team, \
+         CAST('2026-01-02' AS date) AS day, CAST('2026-01-02 03:04:05' AS datetime2) AS at, \
+         CAST('03:04:05' AS time) AS opens, \
+         CAST('2026-01-02 03:04:05 +01:00' AS datetimeoffset) AS at_tz";
+    let full = format!("SELECT {columns}");
+    let empty = format!("SELECT {columns} WHERE 1 = 0");
+    assert_empty_keeps_columns(db.as_ref(), &full, &empty).await;
 }
