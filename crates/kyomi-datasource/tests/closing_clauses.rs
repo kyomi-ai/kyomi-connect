@@ -6,45 +6,14 @@
 
 mod value_support;
 
-use futures_util::StreamExt;
-use kyomi_connect_protocol::ArrowStreamEvent;
-use kyomi_datasource::provider::{DatasourceProvider, QueryStatus};
+use kyomi_datasource::provider::DatasourceProvider;
 use serde_json::json;
-use value_support::{env_or, provider};
+use value_support::{env_or, provider, read};
 
 /// `sql` returns `rows` rows, buffered and streamed.
-async fn returns(db: &dyn DatasourceProvider, sql: &str, rows: u64) {
-    let result = db
-        .execute_query(sql, None, None, false, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        result.status,
-        QueryStatus::Success,
-        "{sql}: {:?}",
-        result.error
-    );
-    assert_eq!(
-        result.record_batch.unwrap().num_rows() as u64,
-        rows,
-        "{sql}"
-    );
-
-    let mut stream = db
-        .execute_query_stream_arrow(sql, None, None, false, None)
-        .await
-        .unwrap();
-    let mut completed = None;
-    while let Some(event) = stream.next().await {
-        if let ArrowStreamEvent::Complete {
-            total_rows_returned,
-            ..
-        } = event.unwrap_or_else(|e| panic!("{sql}: {e}"))
-        {
-            completed = Some(total_rows_returned);
-        }
-    }
-    assert_eq!(completed, Some(rows), "{sql} streamed");
+async fn returns(db: &dyn DatasourceProvider, sql: &str, rows: usize) {
+    let column = read(db, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(column.cells.len(), rows, "{sql}");
 }
 
 #[tokio::test]

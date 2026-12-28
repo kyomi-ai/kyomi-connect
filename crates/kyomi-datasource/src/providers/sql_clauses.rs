@@ -7,6 +7,13 @@
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Dialect {
     /// PostgreSQL and Redshift: no clause is moved.
+    #[cfg(any(
+        feature = "postgres",
+        feature = "redshift",
+        feature = "databricks",
+        feature = "bigquery",
+        test
+    ))]
     Other,
     /// `FOR UPDATE`, which Snowflake documents as the last clause.
     #[cfg(any(feature = "snowflake", test))]
@@ -35,6 +42,7 @@ impl Token<'_> {
         self.text.eq_ignore_ascii_case(word)
     }
 
+    #[cfg(any(feature = "clickhouse", test))]
     fn is_word(&self) -> bool {
         self.text
             .starts_with(|c: char| c.is_alphabetic() || c == '_')
@@ -59,6 +67,13 @@ impl Dialect {
             line_comment: |rest| rest.starts_with("--"),
         };
         match self {
+            #[cfg(any(
+                feature = "postgres",
+                feature = "redshift",
+                feature = "databricks",
+                feature = "bigquery",
+                test
+            ))]
             Self::Other => standard,
             #[cfg(any(feature = "snowflake", test))]
             Self::Snowflake => Lexis {
@@ -112,8 +127,8 @@ fn tokens(sql: &str, dialect: Dialect) -> Vec<Token<'_>> {
             at += rest.find('\n').unwrap_or(rest.len());
             continue;
         }
-        if rest.starts_with("/*") {
-            at += rest[2..].find("*/").map_or(rest.len(), |end| end + 4);
+        if let Some(comment) = rest.strip_prefix("/*") {
+            at += comment.find("*/").map_or(rest.len(), |end| end + 4);
             continue;
         }
         let length = match c {
@@ -160,30 +175,41 @@ fn quoted(rest: &str, close: char, backslash: bool) -> usize {
 
 /// Whether the clause that must stay last begins at `tokens[i]`.
 fn starts_closing_clause(tokens: &[Token<'_>], i: usize, dialect: Dialect) -> bool {
-    let after = |n: usize| tokens.get(i + n);
-    let next_is = |n: usize, word: &str| after(n).is_some_and(|t| t.is(word));
-    let token = &tokens[i];
-    match dialect {
-        Dialect::Other => false,
+    // The words each clause opens with.
+    let clauses: &[&[&str]] = match dialect {
+        #[cfg(any(
+            feature = "postgres",
+            feature = "redshift",
+            feature = "databricks",
+            feature = "bigquery",
+            test
+        ))]
+        Dialect::Other => &[],
         #[cfg(any(feature = "snowflake", test))]
-        Dialect::Snowflake => token.is("FOR") && next_is(1, "UPDATE"),
+        Dialect::Snowflake => &[&["FOR", "UPDATE"]],
         #[cfg(any(feature = "clickhouse", test))]
         Dialect::ClickHouse => {
             // `settings` and `format` may also name a column or a table.
-            token.is("SETTINGS") && after(1).is_some_and(Token::is_word) && next_is(2, "=")
-                || is_format_clause(tokens, i)
+            return tokens[i].is("SETTINGS")
+                && tokens.get(i + 1).is_some_and(Token::is_word)
+                && tokens.get(i + 2).is_some_and(|t| t.is("="))
+                || is_format_clause(tokens, i);
         }
         #[cfg(any(feature = "mysql", test))]
-        Dialect::MySql => {
-            token.is("FOR") && (next_is(1, "UPDATE") || next_is(1, "SHARE"))
-                || token.is("LOCK") && next_is(1, "IN") && next_is(2, "SHARE")
-        }
+        Dialect::MySql => &[
+            &["FOR", "UPDATE"],
+            &["FOR", "SHARE"],
+            &["LOCK", "IN", "SHARE"],
+        ],
         #[cfg(any(feature = "sqlserver", feature = "synapse", test))]
-        Dialect::TSql => {
-            token.is("OPTION") && next_is(1, "(")
-                || token.is("FOR") && (next_is(1, "JSON") || next_is(1, "XML"))
-        }
-    }
+        Dialect::TSql => &[&["OPTION", "("], &["FOR", "JSON"], &["FOR", "XML"]],
+    };
+    clauses.iter().any(|words| {
+        words
+            .iter()
+            .enumerate()
+            .all(|(n, word)| tokens.get(i + n).is_some_and(|t| t.is(word)))
+    })
 }
 
 /// Whether ClickHouse has an output format of this name. The list is

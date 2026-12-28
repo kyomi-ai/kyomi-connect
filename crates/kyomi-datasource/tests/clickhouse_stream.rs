@@ -384,7 +384,9 @@ async fn a_read_only_user_is_told_when_a_cap_was_reached() {
         ),
         (
             "stream_ro_time",
-            "readonly = 1, max_execution_time = 1, timeout_overflow_mode = 'break'",
+            // Small blocks: ClickHouse refuses to sleep for a whole default one.
+            "readonly = 1, max_execution_time = 1, timeout_overflow_mode = 'break', \
+             max_block_size = 100",
             "max_execution_time",
         ),
     ] {

@@ -107,11 +107,12 @@ async fn empty_result_keeps_its_columns() {
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "meta": [{"name": "team", "type": "String"}, {"name": "n", "type": "UInt64"}],
-            "data": [],
-            "rows": 0,
-        })))
+        // As text: ClickHouse writes `meta` before the rows, and `json!` would
+        // sort the two the other way.
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"meta": [{"name": "team", "type": "String"}, {"name": "n", "type": "UInt64"}],
+                "data": [], "rows": 0}"#,
+        ))
         .mount(&server)
         .await;
     let url = reqwest::Url::parse(&server.uri()).unwrap();
