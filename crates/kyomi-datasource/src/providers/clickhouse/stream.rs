@@ -51,7 +51,6 @@ pub(super) async fn forward(
     server_tz_is_utc: bool,
     batch_rows: usize,
     timing: Timing,
-    asked_rows: Option<u64>,
 ) {
     let Timing { start, answered } = timing;
     let Plan {
@@ -112,7 +111,8 @@ pub(super) async fn forward(
                     document.rows,
                     result_bytes,
                     answered,
-                    asked_rows,
+                    // A stream asks the server for no limit.
+                    None,
                 );
                 match caps.reached(&used) {
                     Some(cut) => Err(Error::Internal(cut)),

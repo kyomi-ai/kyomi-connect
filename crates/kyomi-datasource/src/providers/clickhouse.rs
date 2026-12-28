@@ -525,14 +525,12 @@ impl DatasourceProvider for ClickHouseProvider {
     /// Runs `sql` once and passes the rows on in batches of `chunk_size`.
     ///
     /// The caller's limit and offset are not applied here: the query returns
-    /// every row it selects, whatever limit the caller gave. A result of
-    /// exactly `limit` rows from the start is complete for that caller, even
-    /// where a cap in the user's profile holds the same number.
+    /// every row it selects, whatever limit the caller gave.
     async fn execute_query_stream_arrow(
         &self,
         sql: &str,
-        limit: Option<u32>,
-        offset: Option<u32>,
+        _limit: Option<u32>,
+        _offset: Option<u32>,
         _include_total: bool,
         chunk_size: Option<u32>,
     ) -> kyomi_connect_protocol::Result<kyomi_connect_protocol::ArrowStream> {
@@ -555,9 +553,6 @@ impl DatasourceProvider for ClickHouseProvider {
         let server_tz_is_utc = self.server_tz_is_utc;
 
         let (tx, stream) = super::sqlx_common::make_arrow_stream_channel();
-
-        // With an offset, the first rows are not the ones the caller asked for.
-        let asked_rows = limit.filter(|_| offset.unwrap_or(0) == 0).map(u64::from);
 
         let consumer = tx.clone();
         let run = async move {
@@ -619,16 +614,7 @@ impl DatasourceProvider for ClickHouseProvider {
                 start,
                 answered: asked.elapsed(),
             };
-            stream::forward(
-                resp,
-                tx,
-                plan,
-                server_tz_is_utc,
-                batch_rows,
-                answered,
-                asked_rows,
-            )
-            .await;
+            stream::forward(resp, tx, plan, server_tz_is_utc, batch_rows, answered).await;
         };
         tokio::spawn(async move {
             // A dropped reader ends the requests, answered or not. That closes

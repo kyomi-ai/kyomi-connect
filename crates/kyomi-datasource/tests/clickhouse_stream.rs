@@ -461,7 +461,8 @@ async fn a_buffered_result_a_cap_would_cut_is_an_error() {
     }
 }
 
-/// A cap that holds the same number as the limit asked for took nothing.
+/// A cap that holds the same number as the limit written into the query took
+/// nothing. A stream writes none, so the same cap cuts it.
 #[tokio::test]
 #[ignore]
 async fn a_result_that_fills_the_limit_asked_for_is_complete() {
@@ -482,5 +483,5 @@ async fn a_result_that_fills_the_limit_asked_for_is_complete() {
         .execute_query_stream_arrow(NUMBERS, Some(20_000), None, false, None)
         .await
         .unwrap();
-    assert_all(&drain(stream, |_| Duration::ZERO).await, 20_000);
+    assert_error(&drain(stream, |_| Duration::ZERO).await, "max_result_rows");
 }
