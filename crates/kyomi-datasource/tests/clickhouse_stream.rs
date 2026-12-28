@@ -252,7 +252,7 @@ async fn a_dropped_reader_ends_the_query() {
 
     let start = Instant::now();
     while running(provider.as_ref(), "dropped_reader").await != 0 {
-        assert!(start.elapsed() < Duration::from_secs(40), "still running");
+        assert!(start.elapsed() < Duration::from_secs(10), "still running");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
