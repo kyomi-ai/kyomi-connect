@@ -17,6 +17,15 @@ async fn exception_in_the_response_body_fails() {
         .mount(&server)
         .await;
     Mock::given(method("POST"))
+        .and(body_string_contains("FROM system.settings"))
+        .and(body_string_contains("http_send_timeout"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("output_format_json_quote_denormals\t0\t0\n"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "meta": [{"name": "n", "type": "String"}],
             "data": [["1"]],
@@ -44,6 +53,9 @@ async fn exception_in_the_response_body_fails() {
         .unwrap();
     let mut failed = false;
     while let Some(event) = stream.next().await {
+        if let Err(e) = &event {
+            assert!(e.to_string().contains("boom"), "{e}");
+        }
         assert!(
             !matches!(
                 event,

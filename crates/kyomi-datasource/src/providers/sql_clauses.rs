@@ -1,0 +1,291 @@
+//! The clauses a query must end with, so that pagination is written before them.
+//!
+//! This is not a SQL parser. It reads words and brackets, passing over strings,
+//! quoted names and comments, and looks for a few clauses outside all brackets.
+
+/// Whose quoting, comments and closing clauses to read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Dialect {
+    /// PostgreSQL, Redshift and Snowflake: none of the clauses here.
+    Other,
+    /// `SETTINGS` and `FORMAT`.
+    #[cfg(any(feature = "clickhouse", test))]
+    ClickHouse,
+    /// `FOR UPDATE`, `FOR SHARE` and `LOCK IN SHARE MODE`.
+    #[cfg(any(feature = "mysql", test))]
+    MySql,
+    /// `OPTION (…)`, in SQL Server and Synapse.
+    #[cfg(any(feature = "sqlserver", feature = "synapse", test))]
+    TSql,
+}
+
+#[derive(Debug)]
+struct Token<'a> {
+    text: &'a str,
+    start: usize,
+    /// Brackets open around the token.
+    depth: u32,
+}
+
+impl Token<'_> {
+    fn is(&self, word: &str) -> bool {
+        self.text.eq_ignore_ascii_case(word)
+    }
+
+    fn is_word(&self) -> bool {
+        self.text
+            .starts_with(|c: char| c.is_alphabetic() || c == '_')
+    }
+}
+
+/// How one dialect writes what has to be passed over.
+struct Lexis {
+    backslash_escapes: bool,
+    bracket_names: bool,
+    line_comment: fn(&str) -> bool,
+}
+
+impl Dialect {
+    fn lexis(self) -> Lexis {
+        let standard = Lexis {
+            backslash_escapes: false,
+            bracket_names: false,
+            line_comment: |rest| rest.starts_with("--"),
+        };
+        match self {
+            Self::Other => standard,
+            #[cfg(any(feature = "clickhouse", test))]
+            Self::ClickHouse => Lexis {
+                backslash_escapes: true,
+                line_comment: |rest| {
+                    rest.starts_with("--") || rest.starts_with("# ") || rest.starts_with("#!")
+                },
+                ..standard
+            },
+            // MySQL reads `--` as a comment only before a space.
+            #[cfg(any(feature = "mysql", test))]
+            Self::MySql => Lexis {
+                backslash_escapes: true,
+                line_comment: |rest| {
+                    rest.starts_with('#')
+                        || rest
+                            .strip_prefix("--")
+                            .is_some_and(|r| r.chars().next().is_none_or(char::is_whitespace))
+                },
+                ..standard
+            },
+            #[cfg(any(feature = "sqlserver", feature = "synapse", test))]
+            Self::TSql => Lexis {
+                bracket_names: true,
+                ..standard
+            },
+        }
+    }
+}
+
+/// Words, quoted text and single punctuation marks; comments are left out.
+fn tokens(sql: &str, dialect: Dialect) -> Vec<Token<'_>> {
+    let lexis = dialect.lexis();
+    let mut tokens = Vec::new();
+    let mut depth = 0_u32;
+    let mut at = 0;
+    while let Some(c) = sql[at..].chars().next() {
+        let rest = &sql[at..];
+        if c.is_whitespace() {
+            at += c.len_utf8();
+            continue;
+        }
+        if (lexis.line_comment)(rest) {
+            at += rest.find('\n').unwrap_or(rest.len());
+            continue;
+        }
+        if rest.starts_with("/*") {
+            at += rest[2..].find("*/").map_or(rest.len(), |end| end + 4);
+            continue;
+        }
+        let length = match c {
+            '\'' | '"' | '`' => quoted(rest, c, lexis.backslash_escapes),
+            '[' if lexis.bracket_names => quoted(rest, ']', false),
+            c if c.is_alphanumeric() || c == '_' => rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .unwrap_or(rest.len()),
+            c => c.len_utf8(),
+        };
+        // A quoted name has been taken whole, so these are brackets.
+        if matches!(c, ')' | ']') {
+            depth = depth.saturating_sub(1);
+        }
+        tokens.push(Token {
+            text: &sql[at..at + length],
+            start: at,
+            depth,
+        });
+        if c == '(' || c == '[' && !lexis.bracket_names {
+            depth += 1;
+        }
+        at += length;
+    }
+    tokens
+}
+
+/// The length of the quoted text `rest` opens with, up to `close`. A doubled
+/// `close` is read as two quoted texts side by side, which is as good here.
+fn quoted(rest: &str, close: char, backslash: bool) -> usize {
+    let mut chars = rest.char_indices().skip(1);
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' && backslash {
+            chars.next();
+        } else if c == close {
+            return i + c.len_utf8();
+        }
+    }
+    rest.len()
+}
+
+/// Whether the clause that must stay last begins at `tokens[i]`.
+fn starts_closing_clause(tokens: &[Token<'_>], i: usize, dialect: Dialect) -> bool {
+    let after = |n: usize| tokens.get(i + n);
+    let next_is = |n: usize, word: &str| after(n).is_some_and(|t| t.is(word));
+    let token = &tokens[i];
+    match dialect {
+        Dialect::Other => false,
+        #[cfg(any(feature = "clickhouse", test))]
+        Dialect::ClickHouse => {
+            // `settings` and `format` may also name a column or a table.
+            token.is("SETTINGS") && after(1).is_some_and(Token::is_word) && next_is(2, "=")
+                || is_format_clause(tokens, i)
+        }
+        #[cfg(any(feature = "mysql", test))]
+        Dialect::MySql => {
+            token.is("FOR") && (next_is(1, "UPDATE") || next_is(1, "SHARE"))
+                || token.is("LOCK") && next_is(1, "IN") && next_is(2, "SHARE")
+        }
+        #[cfg(any(feature = "sqlserver", feature = "synapse", test))]
+        Dialect::TSql => token.is("OPTION") && next_is(1, "("),
+    }
+}
+
+/// `FORMAT name`, last or followed by `SETTINGS`.
+#[cfg(any(feature = "clickhouse", test))]
+fn is_format_clause(tokens: &[Token<'_>], i: usize) -> bool {
+    let named = tokens.get(i + 1).is_some_and(Token::is_word)
+        && tokens.get(i + 2).is_none_or(|t| t.is("SETTINGS"));
+    let used_as_name = i == 0
+        || ["FROM", "JOIN", "SELECT", "AS", ",", "."]
+            .iter()
+            .any(|word| tokens[i - 1].is(word));
+    tokens[i].is("FORMAT") && named && !used_as_name
+}
+
+/// `sql` before the clauses that must stay last, and those clauses.
+pub(crate) fn split_closing_clauses(sql: &str, dialect: Dialect) -> (&str, &str) {
+    let tokens = tokens(sql, dialect);
+    let start = (0..tokens.len())
+        .find(|&i| tokens[i].depth == 0 && starts_closing_clause(&tokens, i, dialect));
+    match start {
+        Some(i) => (sql[..tokens[i].start].trim_end(), &sql[tokens[i].start..]),
+        None => (sql, ""),
+    }
+}
+
+/// A ClickHouse query without its `FORMAT` clause: the driver reads one format,
+/// and a clause in the query would override the one it asks for.
+#[cfg(feature = "clickhouse")]
+pub(crate) fn without_format_clause(sql: &str) -> String {
+    let tokens = tokens(sql, Dialect::ClickHouse);
+    let clause = (0..tokens.len()).find(|&i| tokens[i].depth == 0 && is_format_clause(&tokens, i));
+    let Some(i) = clause else {
+        return sql.to_string();
+    };
+    let name = &tokens[i + 1];
+    let before = sql[..tokens[i].start].trim_end();
+    let after = &sql[name.start + name.text.len()..];
+    // A line comment before the clause must not swallow what follows it.
+    if after.trim().is_empty() {
+        before.to_string()
+    } else {
+        format!("{before}\n{}", after.trim_start())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tail(sql: &str, dialect: Dialect) -> &str {
+        split_closing_clauses(sql, dialect).1
+    }
+
+    #[test]
+    fn closing_clauses_are_found() {
+        use Dialect::{ClickHouse, MySql, TSql};
+        for (sql, dialect, expected) in [
+            ("SELECT 1 SETTINGS a = 1", ClickHouse, "SETTINGS a = 1"),
+            ("SELECT 1 format JSON", ClickHouse, "format JSON"),
+            (
+                "SELECT 1 FORMAT TSV SETTINGS a = 1",
+                ClickHouse,
+                "FORMAT TSV SETTINGS a = 1",
+            ),
+            (
+                "SELECT '\\' SETTINGS a = 1' x -- FORMAT TSV\n SETTINGS a = 1",
+                ClickHouse,
+                "SETTINGS a = 1",
+            ),
+            ("SELECT x FROM t FOR UPDATE", MySql, "FOR UPDATE"),
+            (
+                "SELECT x FROM t for share nowait",
+                MySql,
+                "for share nowait",
+            ),
+            (
+                "SELECT x FROM t LOCK IN SHARE MODE",
+                MySql,
+                "LOCK IN SHARE MODE",
+            ),
+            (
+                "SELECT [a)b] FROM t OPTION (MAXDOP 1)",
+                TSql,
+                "OPTION (MAXDOP 1)",
+            ),
+        ] {
+            assert_eq!(tail(sql, dialect), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn words_that_are_not_closing_clauses_are_left() {
+        use Dialect::{ClickHouse, MySql, Other, TSql};
+        for (sql, dialect) in [
+            ("SELECT settings FROM t WHERE settings = 1", ClickHouse),
+            ("SELECT format FROM format f", ClickHouse),
+            ("SELECT a AS format FROM t", ClickHouse),
+            ("SELECT formatDateTime(d, '%Y') FROM t", ClickHouse),
+            ("SELECT (SELECT 1 SETTINGS a = 1) x", ClickHouse),
+            ("SELECT 'FOR UPDATE' /* FOR UPDATE */ # FOR UPDATE", MySql),
+            ("SELECT \"OPTION (\" FROM t", TSql),
+            ("SELECT 1 FOR UPDATE", Other),
+        ] {
+            assert_eq!(tail(sql, dialect), "", "{sql}");
+        }
+    }
+
+    #[cfg(feature = "clickhouse")]
+    #[test]
+    fn the_format_clause_is_removed() {
+        for (sql, expected) in [
+            ("SELECT 1 FORMAT JSON", "SELECT 1"),
+            (
+                "SELECT 1 -- c\nFORMAT TSV SETTINGS a = 1",
+                "SELECT 1 -- c\nSETTINGS a = 1",
+            ),
+            (
+                "SELECT 1 SETTINGS a = 1 FORMAT TSV",
+                "SELECT 1 SETTINGS a = 1",
+            ),
+            ("SELECT format FROM t", "SELECT format FROM t"),
+        ] {
+            assert_eq!(without_format_clause(sql), expected, "{sql}");
+        }
+    }
+}

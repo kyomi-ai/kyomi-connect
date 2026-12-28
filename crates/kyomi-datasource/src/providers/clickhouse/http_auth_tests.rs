@@ -32,8 +32,27 @@ async fn authenticated_response(server: &MockServer, sql: &str, body: &str, pass
 #[tokio::test]
 async fn every_http_path_authenticates_without_url_credentials() {
     let server = MockServer::start().await;
-    authenticated_response(&server, "SELECT timezone()", "Europe/Paris", PASSWORD).await;
+    Mock::given(method("POST"))
+        .and(header("X-ClickHouse-User", USERNAME))
+        .and(header("X-ClickHouse-Key", PASSWORD))
+        .and(body_string("SELECT timezone()"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-ClickHouse-Timezone", "Europe/Paris")
+                .set_body_string("Europe/Paris"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
     authenticated_response(&server, "SELECT 1", "1", PASSWORD).await;
+    // Asked before each streamed query.
+    authenticated_response(
+        &server,
+        stream_settings::SETTINGS_QUERY,
+        "output_format_json_quote_denormals\t0\t0\n",
+        PASSWORD,
+    )
+    .await;
     authenticated_response(&server, "EXPLAIN SELECT 1", "ok", PASSWORD).await;
     // Asked once per connection, however many queries follow.
     authenticated_response(
@@ -95,7 +114,7 @@ async fn every_http_path_authenticates_without_url_credentials() {
     assert_eq!(batches, 1);
     assert!(completed);
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 8);
     for request in requests {
         let params: Vec<_> = request.url.query_pairs().collect();
         assert!(

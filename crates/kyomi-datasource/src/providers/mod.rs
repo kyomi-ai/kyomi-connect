@@ -20,6 +20,19 @@
 ))]
 pub(crate) mod sqlx_common;
 
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "redshift",
+    feature = "clickhouse",
+    feature = "snowflake",
+    feature = "databricks",
+    feature = "bigquery",
+    feature = "sqlserver",
+    feature = "synapse",
+))]
+pub(crate) mod sql_clauses;
+
 #[cfg(any(feature = "sqlserver", feature = "synapse"))]
 pub(crate) mod tsql_common;
 

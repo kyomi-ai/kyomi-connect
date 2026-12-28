@@ -249,7 +249,12 @@ impl DatasourceProvider for PostgresProvider {
     ) -> kyomi_connect_protocol::Result<QueryResult> {
         let start = Instant::now();
 
-        let prepared = super::sqlx_common::prepare_query(sql, limit, offset);
+        let prepared = super::sqlx_common::prepare_query(
+            sql,
+            limit,
+            offset,
+            super::sql_clauses::Dialect::Other,
+        );
 
         // Get total count if requested (only for SELECT/WITH queries)
         let total_rows = if prepared.is_select && include_total {
@@ -382,7 +387,12 @@ impl DatasourceProvider for PostgresProvider {
         let start = Instant::now();
         let chunk_size = chunk_size.unwrap_or(100) as usize;
 
-        let prepared = super::sqlx_common::prepare_query(sql, limit, offset);
+        let prepared = super::sqlx_common::prepare_query(
+            sql,
+            limit,
+            offset,
+            super::sql_clauses::Dialect::Other,
+        );
 
         // Get total count if requested (only for SELECT/WITH queries)
         let total_rows = if prepared.is_select && include_total {

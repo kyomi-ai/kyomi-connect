@@ -50,6 +50,11 @@ use crate::type_mapping::map_clickhouse_type;
 use crate::net_policy::NetworkPolicy;
 use kyomi_connect_protocol::Error;
 
+use super::sql_clauses::{Dialect, without_format_clause};
+
+mod stream;
+mod stream_settings;
+
 /// Default ClickHouse HTTP port.
 const DEFAULT_PORT: u16 = 8123;
 /// Default ClickHouse database.
@@ -214,10 +219,12 @@ impl ClickHouseProvider {
             )
             .await
             {
-                Ok(Ok(resp)) if resp.status().is_success() => {
-                    let body = resp.text().await.unwrap_or_default();
-                    body.trim() == "UTC"
-                }
+                // The header names the zone on every response, including one
+                // whose row a profile's `offset` leaves out.
+                Ok(Ok(resp)) if resp.status().is_success() => resp
+                    .headers()
+                    .get("x-clickhouse-timezone")
+                    .is_none_or(|zone| zone == "UTC"),
                 _ => {
                     // If we can't determine the timezone, assume UTC (the most
                     // common ClickHouse configuration).
@@ -365,7 +372,8 @@ impl DatasourceProvider for ClickHouseProvider {
     ) -> kyomi_connect_protocol::Result<QueryResult> {
         let start = Instant::now();
 
-        let prepared = super::sqlx_common::prepare_query(sql, limit, offset);
+        let sql = without_format_clause(sql.trim().trim_end_matches(';'));
+        let prepared = super::sqlx_common::prepare_query(&sql, limit, offset, Dialect::ClickHouse);
 
         let paginated_sql = &prepared.sql;
         let effective_limit = limit.unwrap_or(1000);
@@ -520,6 +528,10 @@ impl DatasourceProvider for ClickHouseProvider {
         })
     }
 
+    /// Runs `sql` once and passes the rows on in batches of `chunk_size`.
+    ///
+    /// The caller's limit and offset are not applied here: the query returns
+    /// every row it selects, whatever limit the caller gave.
     async fn execute_query_stream_arrow(
         &self,
         sql: &str,
@@ -530,241 +542,79 @@ impl DatasourceProvider for ClickHouseProvider {
     ) -> kyomi_connect_protocol::Result<kyomi_connect_protocol::ArrowStream> {
         use std::time::Instant;
 
-        use crate::arrow_builder::ArrowResultBuilder;
-        use kyomi_connect_protocol::ArrowStreamEvent;
-
         let start = Instant::now();
-        let page_size = chunk_size.unwrap_or(10000);
+        let batch_rows = chunk_size.unwrap_or(10000) as usize;
 
         tracing::debug!(
             sql = %sql.chars().take(200).collect::<String>(),
             "ClickHouse: starting Arrow stream"
         );
 
-        // Strip semicolons from the SQL — we'll append LIMIT/OFFSET for pagination.
-        let sql_stripped = sql.trim().trim_end_matches(';').trim().to_string();
-        let sql_upper = sql_stripped.to_uppercase();
-        let is_select = sql_upper.starts_with("SELECT") || sql_upper.starts_with("WITH");
-        let already_has_limit = sql_upper.contains("LIMIT");
+        let sql = without_format_clause(sql.trim().trim_end_matches(';').trim());
 
         // Clone fields needed by the spawned task — &self cannot cross spawn.
         let client = self.client.clone();
         let base_url = self.base_url.clone();
         let database = self.database.clone();
         let server_tz_is_utc = self.server_tz_is_utc;
-        let format = self.result_format().await;
 
         let (tx, stream) = super::sqlx_common::make_arrow_stream_channel();
 
         tokio::spawn(async move {
-            let format = match format {
-                Ok(format) => format,
+            let database = urlencoded(&database);
+            let plan = match stream_settings::plan(&client, &base_url, &database).await {
+                Ok(plan) => plan,
                 Err(e) => {
                     let _ = tx.send(Err(e)).await;
                     return;
                 }
             };
-            let mut offset: u64 = 0;
-            let mut columns: Vec<crate::provider::ColumnInfo> = Vec::new();
-            let mut schema_sent = false;
-            let mut chunk_index: u32 = 0;
-            let mut total_rows_returned: u64 = 0;
+            let url = format!(
+                "{}/?database={}&default_format={}{}",
+                base_url,
+                database,
+                plan.format.url_parameters(),
+                plan.parameters,
+            );
 
-            loop {
-                // Build paginated SQL.
-                let paginated_sql = if is_select && !already_has_limit {
-                    format!("{sql_stripped} LIMIT {page_size} OFFSET {offset}")
-                } else {
-                    // Non-SELECT or already has LIMIT — only do one page.
-                    sql_stripped.clone()
-                };
-
-                let url = format!(
-                    "{}/?database={}&default_format={}",
-                    base_url,
-                    urlencoded(&database),
-                    format.url_parameters(),
-                );
-
-                let resp = match tokio::time::timeout(
-                    crate::DATASOURCE_TIMEOUT_QUERY,
-                    client.post(&url).body(paginated_sql.clone()).send(),
-                )
-                .await
-                {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => {
-                        let _ = tx
-                            .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                "ClickHouse HTTP request failed: {}",
-                                e.without_url()
-                            ))))
-                            .await;
-                        return;
-                    }
-                    Err(_) => {
-                        let _ = tx
-                            .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                "ClickHouse query timed out after {}s",
-                                crate::DATASOURCE_TIMEOUT_QUERY.as_secs()
-                            ))))
-                            .await;
-                        return;
-                    }
-                };
-
-                let status_code = resp.status();
-                let body_text = resp.text().await.unwrap_or_default();
-
-                if !status_code.is_success() {
+            let resp = match tokio::time::timeout(
+                crate::DATASOURCE_TIMEOUT_QUERY,
+                client.post(&url).body(sql).send(),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
                     let _ = tx
                         .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                            "ClickHouse query error: {body_text}"
+                            "ClickHouse HTTP request failed: {}",
+                            e.without_url()
                         ))))
                         .await;
                     return;
                 }
-
-                let parsed: serde_json::Value = match serde_json::from_str(&body_text) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = tx
-                            .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                "Failed to parse ClickHouse response: {e}"
-                            ))))
-                            .await;
-                        return;
-                    }
-                };
-
-                if let Some(exception) = response_exception(&parsed) {
+                Err(_) => {
                     let _ = tx
                         .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                            "ClickHouse query error: {exception}"
+                            "ClickHouse query timed out after {}s",
+                            crate::DATASOURCE_TIMEOUT_QUERY.as_secs()
                         ))))
                         .await;
                     return;
                 }
+            };
 
-                let (page_columns, types) = parse_meta(&parsed);
-                let raw_rows = parse_rows(&parsed, &types, format);
-
-                if !schema_sent {
-                    columns = page_columns;
-                    let builder = ArrowResultBuilder::new(&columns);
-                    let schema_ipc = match super::sqlx_common::schema_to_ipc_bytes(builder.schema())
-                    {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            let _ = tx
-                                .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                    "Arrow schema serialization error: {e}"
-                                ))))
-                                .await;
-                            return;
-                        }
-                    };
-
-                    if tx
-                        .send(Ok(ArrowStreamEvent::Schema {
-                            schema_ipc,
-                            columns: columns.clone(),
-                            total_rows: None,
-                        }))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    schema_sent = true;
-                } else if page_columns.len() != columns.len() {
-                    let _ = tx
-                        .send(Err(kyomi_connect_protocol::Error::Internal(
-                            "ClickHouse schema changed between result pages".into(),
-                        )))
-                        .await;
-                    return;
-                }
-
-                let rows_in_page = raw_rows.len();
-
-                if rows_in_page > 0 {
-                    let mut builder = ArrowResultBuilder::new(&columns);
-                    for row in &raw_rows {
-                        clickhouse_row_to_arrow(
-                            row,
-                            &columns,
-                            &types,
-                            &mut builder,
-                            server_tz_is_utc,
-                        );
-                    }
-                    match builder.finish_to_ipc() {
-                        Ok(ipc_bytes) => {
-                            if tx
-                                .send(Ok(ArrowStreamEvent::Batch {
-                                    ipc_bytes,
-                                    chunk_index,
-                                }))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                            chunk_index += 1;
-                        }
-                        Err(e) => {
-                            let _ = tx
-                                .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                    "Arrow IPC serialization error: {e}"
-                                ))))
-                                .await;
-                            return;
-                        }
-                    }
-                    total_rows_returned += rows_in_page as u64;
-                    offset += rows_in_page as u64;
-                }
-
-                // Fewer rows than page size → last page, or non-SELECT → one page only.
-                if rows_in_page < page_size as usize || !is_select || already_has_limit {
-                    break;
-                }
-            }
-
-            // If schema was never sent (zero rows), send empty schema.
-            if !schema_sent {
-                let empty_builder = ArrowResultBuilder::new(&[]);
-                let schema_ipc =
-                    match super::sqlx_common::schema_to_ipc_bytes(empty_builder.schema()) {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            let _ = tx
-                                .send(Err(kyomi_connect_protocol::Error::Internal(format!(
-                                    "Arrow schema serialization error: {e}"
-                                ))))
-                                .await;
-                            return;
-                        }
-                    };
+            if !resp.status().is_success() {
+                let body = resp.text().await.unwrap_or_default();
                 let _ = tx
-                    .send(Ok(ArrowStreamEvent::Schema {
-                        schema_ipc,
-                        columns: Vec::new(),
-                        total_rows: None,
-                    }))
+                    .send(Err(kyomi_connect_protocol::Error::Internal(format!(
+                        "ClickHouse query error: {body}"
+                    ))))
                     .await;
+                return;
             }
 
-            let execution_time_ms = start.elapsed().as_millis() as i64;
-            let _ = tx
-                .send(Ok(ArrowStreamEvent::Complete {
-                    execution_time_ms: Some(execution_time_ms),
-                    bytes_processed: None,
-                    total_chunks: chunk_index,
-                    total_rows_returned,
-                }))
-                .await;
+            stream::forward(resp, tx, plan, server_tz_is_utc, batch_rows, start).await;
         });
 
         Ok(stream)
@@ -878,38 +728,54 @@ fn parse_meta(parsed: &Value) -> (Vec<ColumnInfo>, Vec<String>) {
         .unwrap_or_default()
 }
 
-/// Rows of a response's `"data"` array, with `NULL` as JSON null, null bytes
-/// removed and zoned `DateTime64` values moved to UTC.
+/// Reads the rows of a response's `"data"` array, with `NULL` as JSON null,
+/// null bytes removed and zoned `DateTime64` values moved to UTC.
+struct RowParser {
+    zones: Vec<Option<chrono_tz::Tz>>,
+    nullable: Vec<bool>,
+    format: ResultFormat,
+}
+
+impl RowParser {
+    fn new(types: &[String], format: ResultFormat) -> Self {
+        Self {
+            zones: types.iter().map(|t| datetime64_zone(t)).collect(),
+            nullable: types.iter().map(|t| holds_null(t)).collect(),
+            format,
+        }
+    }
+
+    fn parse(&self, cells: &[Value]) -> Vec<Value> {
+        cells
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                // Where a column cannot hold NULL, that text is the value itself.
+                if self.format == ResultFormat::Strings
+                    && self.nullable.get(i) == Some(&true)
+                    && cell.as_str() == Some(STRINGS_FORMAT_NULL)
+                {
+                    return Value::Null;
+                }
+                let cell = sanitize_null_bytes(cell.clone());
+                match self.zones.get(i).copied().flatten() {
+                    Some(zone) => zoned_to_utc(cell, zone),
+                    None => cell,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Every row of a response's `"data"` array.
 fn parse_rows(parsed: &Value, types: &[String], format: ResultFormat) -> Vec<Vec<Value>> {
-    let zones: Vec<Option<chrono_tz::Tz>> = types.iter().map(|t| datetime64_zone(t)).collect();
-    let nullable: Vec<bool> = types.iter().map(|t| holds_null(t)).collect();
+    let parser = RowParser::new(types, format);
     parsed
         .get("data")
         .and_then(|d| d.as_array())
         .map(|data| {
             data.iter()
-                .map(|row| {
-                    let cells = row.as_array().map(Vec::as_slice).unwrap_or_default();
-                    cells
-                        .iter()
-                        .enumerate()
-                        .map(|(i, cell)| {
-                            // Where a column cannot hold NULL, that text is the
-                            // value itself.
-                            if format == ResultFormat::Strings
-                                && nullable.get(i) == Some(&true)
-                                && cell.as_str() == Some(STRINGS_FORMAT_NULL)
-                            {
-                                return Value::Null;
-                            }
-                            let cell = sanitize_null_bytes(cell.clone());
-                            match zones.get(i).copied().flatten() {
-                                Some(zone) => zoned_to_utc(cell, zone),
-                                None => cell,
-                            }
-                        })
-                        .collect()
-                })
+                .map(|row| parser.parse(row.as_array().map(Vec::as_slice).unwrap_or_default()))
                 .collect()
         })
         .unwrap_or_default()

@@ -264,7 +264,8 @@ impl DatasourceProvider for RedshiftProvider {
     ) -> kyomi_connect_protocol::Result<QueryResult> {
         let start = Instant::now();
 
-        let prepared = sqlx_common::prepare_query(sql, limit, offset);
+        let prepared =
+            sqlx_common::prepare_query(sql, limit, offset, super::sql_clauses::Dialect::Other);
 
         // Get total count if requested
         let total_rows = if prepared.is_select && include_total {
@@ -371,7 +372,8 @@ impl DatasourceProvider for RedshiftProvider {
         let start = Instant::now();
         let chunk_size = chunk_size.unwrap_or(100) as usize;
 
-        let prepared = sqlx_common::prepare_query(sql, limit, offset);
+        let prepared =
+            sqlx_common::prepare_query(sql, limit, offset, super::sql_clauses::Dialect::Other);
 
         // Get total count if requested (only for SELECT/WITH queries)
         let total_rows = if prepared.is_select && include_total {

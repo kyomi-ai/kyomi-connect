@@ -31,6 +31,8 @@ use arrow::datatypes::Schema;
 use arrow::ipc::writer::StreamWriter;
 use kyomi_connect_protocol::ArrowStreamEvent;
 
+use super::sql_clauses::{Dialect, split_closing_clauses};
+
 // ---------------------------------------------------------------------------
 // prepare_query — shared SQL normalisation + pagination
 // ---------------------------------------------------------------------------
@@ -50,7 +52,14 @@ pub(crate) struct PreparedQuery {
 ///
 /// Used by PostgreSQL, MySQL, ClickHouse, and Snowflake (all share the same
 /// normalisation rules).
-pub(crate) fn prepare_query(sql: &str, limit: Option<u32>, offset: Option<u32>) -> PreparedQuery {
+///
+/// The pagination is written before the clauses `dialect` requires to be last.
+pub(crate) fn prepare_query(
+    sql: &str,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    dialect: Dialect,
+) -> PreparedQuery {
     let sql_stripped = sql.trim().trim_end_matches(';').trim();
     let sql_upper = sql_stripped.to_uppercase();
     let is_select = sql_upper.starts_with("SELECT") || sql_upper.starts_with("WITH");
@@ -59,7 +68,11 @@ pub(crate) fn prepare_query(sql: &str, limit: Option<u32>, offset: Option<u32>) 
     let effective_offset = offset.unwrap_or(0);
 
     let paginated_sql = if is_select && !sql_upper.contains("LIMIT") {
-        format!("{sql_stripped} LIMIT {effective_limit} OFFSET {effective_offset}")
+        let pagination = format!("LIMIT {effective_limit} OFFSET {effective_offset}");
+        match split_closing_clauses(sql_stripped, dialect) {
+            (_, "") => format!("{sql_stripped} {pagination}"),
+            (head, tail) => format!("{head}\n{pagination}\n{tail}"),
+        }
     } else {
         sql_stripped.to_string()
     };
@@ -459,36 +472,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pagination_goes_before_closing_clauses() {
+        let prepared = prepare_query("SELECT x FROM t FOR UPDATE", None, None, Dialect::MySql);
+        assert_eq!(
+            prepared.sql,
+            "SELECT x FROM t\nLIMIT 1000 OFFSET 0\nFOR UPDATE"
+        );
+        let prepared = prepare_query(
+            "SELECT 1 -- c\nSETTINGS a = 1",
+            Some(5),
+            None,
+            Dialect::ClickHouse,
+        );
+        assert_eq!(
+            prepared.sql,
+            "SELECT 1 -- c\nLIMIT 5 OFFSET 0\nSETTINGS a = 1"
+        );
+        // PostgreSQL takes the pagination after a locking clause.
+        let prepared = prepare_query("SELECT x FROM t FOR UPDATE", None, None, Dialect::Other);
+        assert_eq!(
+            prepared.sql,
+            "SELECT x FROM t FOR UPDATE LIMIT 1000 OFFSET 0"
+        );
+    }
+
+    #[test]
     fn prepare_query_strips_semicolons_and_whitespace() {
-        let pq = prepare_query("  SELECT 1 ;  ", None, None);
+        let pq = prepare_query("  SELECT 1 ;  ", None, None, Dialect::Other);
         assert_eq!(pq.sql, "SELECT 1 LIMIT 1000 OFFSET 0");
         assert!(pq.is_select);
     }
 
     #[test]
     fn prepare_query_applies_custom_limit_offset() {
-        let pq = prepare_query("SELECT * FROM t", Some(50), Some(10));
+        let pq = prepare_query("SELECT * FROM t", Some(50), Some(10), Dialect::Other);
         assert_eq!(pq.sql, "SELECT * FROM t LIMIT 50 OFFSET 10");
         assert!(pq.is_select);
     }
 
     #[test]
     fn prepare_query_preserves_existing_limit() {
-        let pq = prepare_query("SELECT * FROM t LIMIT 5", Some(50), Some(10));
+        let pq = prepare_query(
+            "SELECT * FROM t LIMIT 5",
+            Some(50),
+            Some(10),
+            Dialect::Other,
+        );
         assert_eq!(pq.sql, "SELECT * FROM t LIMIT 5");
         assert!(pq.is_select);
     }
 
     #[test]
     fn prepare_query_non_select() {
-        let pq = prepare_query("INSERT INTO t VALUES (1)", None, None);
+        let pq = prepare_query("INSERT INTO t VALUES (1)", None, None, Dialect::Other);
         assert_eq!(pq.sql, "INSERT INTO t VALUES (1)");
         assert!(!pq.is_select);
     }
 
     #[test]
     fn prepare_query_with_cte() {
-        let pq = prepare_query("WITH cte AS (SELECT 1) SELECT * FROM cte", None, None);
+        let pq = prepare_query(
+            "WITH cte AS (SELECT 1) SELECT * FROM cte",
+            None,
+            None,
+            Dialect::Other,
+        );
         assert!(pq.is_select);
         assert!(pq.sql.contains("LIMIT 1000"));
     }
