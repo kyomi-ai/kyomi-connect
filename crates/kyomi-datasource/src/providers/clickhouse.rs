@@ -30,15 +30,14 @@
 //! | `username` | string | `"default"` | ClickHouse username |
 //! | `password` | string | `""` | ClickHouse password |
 
-use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
 
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
 use serde_json::Value;
-use tokio::sync::OnceCell;
 
 use crate::provider::{
     ColumnInfo, DatasourceProvider, DryRunResult, QueryResult, QueryStatus, SimpleType,
@@ -50,7 +49,7 @@ use crate::type_mapping::map_clickhouse_type;
 use crate::net_policy::NetworkPolicy;
 use kyomi_connect_protocol::Error;
 
-use super::sql_clauses::{Dialect, without_format_clause};
+use super::sql_clauses::{Dialect, limit_bounds_result, without_format_clause};
 
 mod stream;
 mod stream_settings;
@@ -77,9 +76,6 @@ pub struct ClickHouseProvider {
     /// Whether the server timezone is UTC. Used to annotate DateTime strings
     /// with "Z" so JavaScript correctly interprets them as UTC.
     server_tz_is_utc: bool,
-    /// Whether this user may set `output_format_json_quote_denormals`, asked
-    /// once, at the first query.
-    may_quote_denormals: Arc<OnceCell<bool>>,
     /// SSH tunnel, if configured. Held to keep the tunnel alive.
     #[cfg(feature = "ssh")]
     _ssh_tunnel: Option<SshTunnel>,
@@ -248,47 +244,8 @@ impl ClickHouseProvider {
             base_url,
             database,
             server_tz_is_utc,
-            may_quote_denormals: Arc::new(OnceCell::new()),
             #[cfg(feature = "ssh")]
             _ssh_tunnel: ssh_tunnel,
-        })
-    }
-
-    /// The result format to ask for, as URL parameters.
-    ///
-    /// ClickHouse's JSON writes `NaN` and `Infinity` as `null` unless a setting
-    /// says to quote them. A user in read-only mode may not change settings, so
-    /// such a user gets the format that writes every value as a string.
-    async fn result_format(&self) -> Result<ResultFormat, Error> {
-        let may_quote = self
-            .may_quote_denormals
-            .get_or_try_init(|| async {
-                let response = self
-                    .execute_http(
-                        "SELECT readonly FROM system.settings \
-                         WHERE name = 'output_format_json_quote_denormals'",
-                        None,
-                    )
-                    .await?;
-                let success = response.status().is_success();
-                let body = response.text().await.unwrap_or_default();
-                // The server refused the request itself, e.g. the password.
-                if !success {
-                    return Err(Error::Internal(body));
-                }
-                match body.trim() {
-                    "0" => Ok(true),
-                    "1" => Ok(false),
-                    other => Err(Error::Internal(format!(
-                        "Could not read whether ClickHouse lets this user change settings: {other}"
-                    ))),
-                }
-            })
-            .await?;
-        Ok(if *may_quote {
-            ResultFormat::Json
-        } else {
-            ResultFormat::Strings
         })
     }
 
@@ -392,14 +349,20 @@ impl DatasourceProvider for ClickHouseProvider {
             "Executing ClickHouse query"
         );
 
-        let format = match self.result_format().await {
-            Ok(format) => format,
+        // The limit written here, when it bounds the whole result.
+        let asked_rows = (prepared.sql != prepared.sql_stripped
+            && limit_bounds_result(&prepared.sql, Dialect::ClickHouse))
+        .then_some(u64::from(effective_limit));
+
+        let database = urlencoded(&self.database);
+        let plan = match stream_settings::plan(&self.client, &self.base_url, &database).await {
+            Ok(plan) => plan,
             Err(e) => return Ok(QueryResult::error(e.to_string())),
         };
-        let response = match self
-            .execute_http(paginated_sql, Some(format.url_parameters()))
-            .await
-        {
+        let format = plan.format;
+        let parameters = format!("{}{}", format.url_parameters(), plan.parameters);
+        let asked = Instant::now();
+        let response = match self.execute_http(paginated_sql, Some(&parameters)).await {
             Ok(r) => r,
             Err(e) => {
                 return Ok(QueryResult {
@@ -429,6 +392,9 @@ impl DatasourceProvider for ClickHouseProvider {
                     .or_else(|| v.get("read_bytes").and_then(|b| b.as_i64()))
             });
 
+        let answered = asked.elapsed();
+        let result_bytes = stream::result_bytes(&response);
+        let tag = stream::exception_tag(&response);
         let status_code = response.status();
         let body = response.text().await.unwrap_or_default();
 
@@ -458,7 +424,13 @@ impl DatasourceProvider for ClickHouseProvider {
                     has_more: false,
                     bytes_processed: None,
                     execution_time_ms: Some(start.elapsed().as_millis() as i64),
-                    error: Some(format!("Failed to parse ClickHouse response: {e}")),
+                    error: Some(stream::failure(
+                        &e.to_string(),
+                        stream::tail(body.as_bytes()),
+                        tag.as_deref(),
+                        Duration::ZERO,
+                        plan.send_timeout,
+                    )),
                     record_batch: None,
                     job_id: None,
                 });
@@ -469,6 +441,19 @@ impl DatasourceProvider for ClickHouseProvider {
             return Ok(QueryResult::error(format!(
                 "ClickHouse query error: {exception}"
             )));
+        }
+
+        let used = stream_settings::Used::new(
+            &parsed["statistics"],
+            parsed["data"]
+                .as_array()
+                .map_or(0, |rows| rows.len() as u64),
+            result_bytes,
+            answered,
+            asked_rows,
+        );
+        if let Some(cut) = plan.caps.reached(&used) {
+            return Ok(QueryResult::error(cut));
         }
 
         let (columns, types) = parse_meta(&parsed);
@@ -540,12 +525,14 @@ impl DatasourceProvider for ClickHouseProvider {
     /// Runs `sql` once and passes the rows on in batches of `chunk_size`.
     ///
     /// The caller's limit and offset are not applied here: the query returns
-    /// every row it selects, whatever limit the caller gave.
+    /// every row it selects, whatever limit the caller gave. A result of
+    /// exactly `limit` rows from the start is complete for that caller, even
+    /// where a cap in the user's profile holds the same number.
     async fn execute_query_stream_arrow(
         &self,
         sql: &str,
-        _limit: Option<u32>,
-        _offset: Option<u32>,
+        limit: Option<u32>,
+        offset: Option<u32>,
         _include_total: bool,
         chunk_size: Option<u32>,
     ) -> kyomi_connect_protocol::Result<kyomi_connect_protocol::ArrowStream> {
@@ -569,7 +556,11 @@ impl DatasourceProvider for ClickHouseProvider {
 
         let (tx, stream) = super::sqlx_common::make_arrow_stream_channel();
 
-        tokio::spawn(async move {
+        // With an offset, the first rows are not the ones the caller asked for.
+        let asked_rows = limit.filter(|_| offset.unwrap_or(0) == 0).map(u64::from);
+
+        let consumer = tx.clone();
+        let run = async move {
             let database = urlencoded(&database);
             let plan = match stream_settings::plan(&client, &base_url, &database).await {
                 Ok(plan) => plan,
@@ -628,7 +619,23 @@ impl DatasourceProvider for ClickHouseProvider {
                 start,
                 answered: asked.elapsed(),
             };
-            stream::forward(resp, tx, plan, server_tz_is_utc, batch_rows, answered).await;
+            stream::forward(
+                resp,
+                tx,
+                plan,
+                server_tz_is_utc,
+                batch_rows,
+                answered,
+                asked_rows,
+            )
+            .await;
+        };
+        tokio::spawn(async move {
+            // A dropped reader ends the requests, answered or not.
+            tokio::select! {
+                () = run => {}
+                () = consumer.closed() => {}
+            }
         });
 
         Ok(stream)

@@ -1,4 +1,4 @@
-//! What a streamed query is sent with, so that a setting in the user's profile
+//! What a query is sent with, so that a setting in the user's profile
 //! cannot shorten its result without an error.
 //!
 //! - `limit` and `offset` are sent as 0. The server accepts that from anyone,
@@ -12,10 +12,11 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use kyomi_connect_protocol::Error;
+use serde_json::Value;
 
 use super::ResultFormat;
 
-/// Sent with every request of a streamed query, this one included.
+/// Sent with every query, and with this read of the settings.
 const NO_PROFILE_WINDOW: &str = "&limit=0&offset=0";
 
 /// One row, so that a profile's cap on result rows does not refuse it.
@@ -55,6 +56,29 @@ pub(super) struct Used {
     pub(super) rows_read: u64,
     pub(super) bytes_read: u64,
     pub(super) elapsed: Duration,
+    /// The most rows the caller asked for, where it asked.
+    pub(super) asked_rows: Option<u64>,
+}
+
+impl Used {
+    /// From a response's `statistics` and what was counted beside them.
+    pub(super) fn new(
+        statistics: &Value,
+        result_rows: u64,
+        result_bytes: Option<u64>,
+        elapsed: Duration,
+        asked_rows: Option<u64>,
+    ) -> Self {
+        let read = |name: &str| statistics.get(name).and_then(Value::as_u64).unwrap_or(0);
+        Self {
+            result_rows,
+            result_bytes,
+            rows_read: read("rows_read"),
+            bytes_read: read("bytes_read"),
+            elapsed,
+            asked_rows,
+        }
+    }
 }
 
 impl Caps {
@@ -67,10 +91,12 @@ impl Caps {
                  database administrator to raise {cap} or set {mode}='throw'."
             ))
         };
-        if self.result_rows > 0 && used.result_rows >= self.result_rows {
+        // Every row asked for is there, so a cap on the result took none of them.
+        let filled = used.asked_rows == Some(used.result_rows);
+        if !filled && self.result_rows > 0 && used.result_rows >= self.result_rows {
             return cut("result_overflow_mode", "max_result_rows");
         }
-        if self.result_bytes > 0 {
+        if !filled && self.result_bytes > 0 {
             match used.result_bytes {
                 Some(bytes) if bytes < self.result_bytes => {}
                 Some(_) => return cut("result_overflow_mode", "max_result_bytes"),
@@ -286,6 +312,23 @@ mod tests {
         ] {
             let error = plan.caps.reached(&used).unwrap();
             assert!(error.contains(cap), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_result_holding_every_row_asked_for_was_not_cut() {
+        let plan = settings(&[
+            ("result_overflow_mode", "break", false),
+            ("max_result_rows", "10", false),
+        ]);
+        let used = |result_rows, asked_rows| Used {
+            result_rows,
+            asked_rows,
+            ..Used::default()
+        };
+        assert_eq!(plan.caps.reached(&used(10, Some(10))), None);
+        for cut in [used(10, Some(11)), used(10, None), used(12, Some(10))] {
+            assert!(plan.caps.reached(&cut).is_some(), "{cut:?}");
         }
     }
 

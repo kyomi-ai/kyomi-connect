@@ -1,8 +1,11 @@
 //! A response that reports an exception is an error, whatever rows it carries.
 
+use std::time::Duration;
+
 use super::*;
 use futures_util::StreamExt;
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wiremock::matchers::{body_string_contains, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -102,11 +105,6 @@ async fn empty_result_keeps_its_columns() {
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(body_string_contains("system.settings"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("0"))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
         // As text: ClickHouse writes `meta` before the rows, and `json!` would
         // sort the two the other way.
         .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -128,4 +126,71 @@ async fn empty_result_keeps_its_columns() {
         &["team", "n"],
     )
     .await;
+}
+
+/// The next request on a new connection, to its end.
+async fn request(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, String) {
+    let (mut connection, _) = listener.accept().await.unwrap();
+    let mut received = Vec::new();
+    loop {
+        let mut buffer = [0; 4096];
+        let read = connection.read(&mut buffer).await.unwrap();
+        assert!(read > 0, "the request broke off");
+        received.extend_from_slice(&buffer[..read]);
+        let text = String::from_utf8_lossy(&received);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let length = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, value)| value.trim().parse().unwrap());
+        if body.len() >= length {
+            let body = body.to_string();
+            return (connection, body);
+        }
+    }
+}
+
+/// A reader that goes before the server has answered takes the request along.
+#[tokio::test]
+async fn a_dropped_reader_ends_an_unanswered_query() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (asked, was_asked) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        for answer in ["UTC", "output_format_json_quote_denormals=0=0\n"] {
+            let (mut connection, _) = request(&listener).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",
+                answer.len()
+            );
+            connection.write_all(response.as_bytes()).await.unwrap();
+        }
+        let (mut connection, body) = request(&listener).await;
+        assert_eq!(body, "SELECT quiet");
+        asked.send(()).unwrap();
+        // Returns once the client has closed.
+        connection.read(&mut [0; 1]).await.unwrap_or(0)
+    });
+    let provider = ClickHouseProvider::new(
+        &json!({"host": "127.0.0.1", "port": port, "database": "d"}),
+        &json!({"username": "u", "password": "p"}),
+    )
+    .await
+    .unwrap();
+
+    let stream = provider
+        .execute_query_stream_arrow("SELECT quiet", None, None, false, None)
+        .await
+        .unwrap();
+    was_asked.await.unwrap();
+    drop(stream);
+
+    let closed = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("the connection stayed open")
+        .unwrap();
+    assert_eq!(closed, 0);
 }

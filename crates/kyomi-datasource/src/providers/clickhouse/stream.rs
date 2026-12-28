@@ -51,6 +51,7 @@ pub(super) async fn forward(
     server_tz_is_utc: bool,
     batch_rows: usize,
     timing: Timing,
+    asked_rows: Option<u64>,
 ) {
     let Timing { start, answered } = timing;
     let Plan {
@@ -59,18 +60,8 @@ pub(super) async fn forward(
         caps,
         ..
     } = plan;
-    // Sent with the headers only when the query was asked to end first.
-    let result_bytes = response
-        .headers()
-        .get("x-clickhouse-summary")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| serde_json::from_str::<Value>(v).ok())
-        .and_then(|v| v.get("result_bytes")?.as_str()?.parse::<u64>().ok());
-    let tag = response
-        .headers()
-        .get("x-clickhouse-exception-tag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let result_bytes = result_bytes(&response);
+    let tag = exception_tag(&response);
     // The longest the response waited to be taken further.
     let stalled = Arc::new(AtomicU64::new(0));
     let longest_wait = stalled.clone();
@@ -116,20 +107,13 @@ pub(super) async fn forward(
                 )))
             }
             (Ok(()), None) => {
-                let read = |name: &str| {
-                    document
-                        .statistics
-                        .get(name)
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                };
-                let used = Used {
-                    result_rows: document.rows,
+                let used = Used::new(
+                    &document.statistics,
+                    document.rows,
                     result_bytes,
-                    rows_read: read("rows_read"),
-                    bytes_read: read("bytes_read"),
-                    elapsed: answered,
-                };
+                    answered,
+                    asked_rows,
+                );
                 match caps.reached(&used) {
                     Some(cut) => Err(Error::Internal(cut)),
                     None => Ok(ArrowStreamEvent::Complete {
@@ -160,7 +144,7 @@ pub(super) async fn forward(
     tokio::select! {
         () = receive(response, chunks, &stalled) => {}
         // Dropping the response closes the connection, and the server ends a
-        // query it can no longer write to.
+        // query when it next fails to write to it.
         () = closed.closed() => {}
     }
 
@@ -223,8 +207,27 @@ impl Read for ChunkReader {
     }
 }
 
+/// The size of the result, which the server sends with the headers only when
+/// the query was asked to end first.
+pub(super) fn result_bytes(response: &reqwest::Response) -> Option<u64> {
+    let summary = response.headers().get("x-clickhouse-summary")?;
+    let summary: Value = serde_json::from_str(summary.to_str().ok()?).ok()?;
+    summary.get("result_bytes")?.as_str()?.parse().ok()
+}
+
+/// What marks the server's error text in this response.
+pub(super) fn exception_tag(response: &reqwest::Response) -> Option<String> {
+    let tag = response.headers().get("x-clickhouse-exception-tag")?;
+    Some(tag.to_str().ok()?.to_string())
+}
+
+/// The end of a response, where the server's error text is.
+pub(super) fn tail(body: &[u8]) -> &[u8] {
+    &body[body.len().saturating_sub(TAIL_BYTES)..]
+}
+
 /// Why a response could not be read to its end.
-fn failure(
+pub(super) fn failure(
     read_error: &str,
     tail: &[u8],
     tag: Option<&str>,

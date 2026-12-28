@@ -1,4 +1,4 @@
-//! A streamed ClickHouse result is every row the query selects, or an error.
+//! A ClickHouse result, streamed or buffered, is every row asked for, or an error.
 //!
 //! Run with: `cargo test -p kyomi-datasource --test clickhouse_stream -- --ignored`
 //! against a server whose test user may manage access (the Docker image with
@@ -15,7 +15,7 @@ use arrow::datatypes::{DataType, UInt64Type};
 use arrow::ipc::reader::StreamReader;
 use futures_util::StreamExt;
 use kyomi_connect_protocol::{ArrowStream, ArrowStreamEvent};
-use kyomi_datasource::provider::DatasourceProvider;
+use kyomi_datasource::provider::{DatasourceProvider, QueryStatus};
 use serde_json::json;
 
 const PASSWORD: &str = "test_password";
@@ -403,4 +403,84 @@ async fn a_read_only_user_is_told_when_a_cap_was_reached() {
         let cut = stream(provider.as_ref(), sql).await;
         assert_error(&cut, cap);
     }
+}
+
+/// How many rows a buffered query returned, or why it failed.
+async fn buffered(
+    provider: &dyn DatasourceProvider,
+    sql: &str,
+    limit: u32,
+) -> Result<usize, String> {
+    let result = provider
+        .execute_query(sql, Some(limit), None, false, None)
+        .await
+        .unwrap();
+    match result.status {
+        QueryStatus::Success => Ok(result.record_batch.map_or(0, |b| b.num_rows())),
+        _ => Err(result.error.unwrap_or_default()),
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_profile_limit_or_offset_does_not_shorten_a_buffered_result() {
+    for (name, settings) in [
+        ("buffered_limit", "limit = 500"),
+        ("buffered_offset", "offset = 5"),
+    ] {
+        let provider = user_with(name, settings).await;
+
+        let rows = buffered(provider.as_ref(), NUMBERS, 100_000).await;
+
+        assert_eq!(rows, Ok(100_000), "{settings}");
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_buffered_result_a_cap_would_cut_is_an_error() {
+    for (name, settings, naming) in [
+        (
+            "buffered_break",
+            "max_result_rows = 20000, result_overflow_mode = 'break'",
+            "Limit for result exceeded",
+        ),
+        (
+            "buffered_ro_break",
+            "readonly = 1, max_result_rows = 20000, result_overflow_mode = 'break'",
+            "max_result_rows",
+        ),
+    ] {
+        let provider = user_with(name, settings).await;
+
+        let error = buffered(provider.as_ref(), NUMBERS, 100_000)
+            .await
+            .expect_err(settings);
+
+        assert!(error.contains(naming), "{naming} not in: {error}");
+    }
+}
+
+/// A cap that holds the same number as the limit asked for took nothing.
+#[tokio::test]
+#[ignore]
+async fn a_result_that_fills_the_limit_asked_for_is_complete() {
+    let provider = user_with(
+        "cap_at_limit",
+        "readonly = 1, max_result_rows = 20000, result_overflow_mode = 'break', \
+         max_block_size = 1000",
+    )
+    .await;
+
+    assert_eq!(
+        buffered(provider.as_ref(), NUMBERS, 20_000).await,
+        Ok(20_000)
+    );
+    assert!(buffered(provider.as_ref(), NUMBERS, 30_000).await.is_err());
+
+    let stream = provider
+        .execute_query_stream_arrow(NUMBERS, Some(20_000), None, false, None)
+        .await
+        .unwrap();
+    assert_all(&drain(stream, |_| Duration::ZERO).await, 20_000);
 }

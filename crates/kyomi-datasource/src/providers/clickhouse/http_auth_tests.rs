@@ -45,7 +45,7 @@ async fn every_http_path_authenticates_without_url_credentials() {
         .mount(&server)
         .await;
     authenticated_response(&server, "SELECT 1", "1", PASSWORD).await;
-    // Asked before each streamed query.
+    // Asked before each query.
     authenticated_response(
         &server,
         stream_settings::SETTINGS_QUERY,
@@ -54,15 +54,6 @@ async fn every_http_path_authenticates_without_url_credentials() {
     )
     .await;
     authenticated_response(&server, "EXPLAIN SELECT 1", "ok", PASSWORD).await;
-    // Asked once per connection, however many queries follow.
-    authenticated_response(
-        &server,
-        "SELECT readonly FROM system.settings \
-         WHERE name = 'output_format_json_quote_denormals'",
-        "0\n",
-        PASSWORD,
-    )
-    .await;
     let response = r#"{"meta":[{"name":"name","type":"String"}],"data":[["fixture_db"]]}"#;
     // Query, discovery and streaming share this JSON response, while auth is required.
     Mock::given(method("POST"))
@@ -114,7 +105,7 @@ async fn every_http_path_authenticates_without_url_credentials() {
     assert_eq!(batches, 1);
     assert!(completed);
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 8);
+    assert_eq!(requests.len(), 9);
     for request in requests {
         let params: Vec<_> = request.url.query_pairs().collect();
         assert!(

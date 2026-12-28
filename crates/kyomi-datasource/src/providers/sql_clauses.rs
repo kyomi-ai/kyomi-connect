@@ -358,6 +358,15 @@ pub(crate) fn split_closing_clauses(sql: &str, dialect: Dialect) -> (&str, &str)
     }
 }
 
+/// Whether a `LIMIT` in `sql` bounds the whole of its result: it is not inside
+/// brackets or a comment, and no `SELECT` is joined to another.
+#[cfg(feature = "clickhouse")]
+pub(crate) fn limit_bounds_result(sql: &str, dialect: Dialect) -> bool {
+    let tokens = tokens(sql, dialect);
+    let outside = |word: &str| tokens.iter().any(|t| t.depth == 0 && t.is(word));
+    outside("LIMIT") && !["UNION", "EXCEPT", "INTERSECT"].into_iter().any(outside)
+}
+
 /// A ClickHouse query without its `FORMAT` clause: the driver reads one format,
 /// and a clause in the query would override the one it asks for.
 #[cfg(feature = "clickhouse")]
@@ -470,5 +479,16 @@ mod tests {
         ] {
             assert_eq!(without_format_clause(sql), expected, "{sql}");
         }
+    }
+
+    #[cfg(feature = "clickhouse")]
+    #[test]
+    fn a_limit_that_bounds_the_whole_result() {
+        let bounds = |sql| limit_bounds_result(sql, Dialect::ClickHouse);
+        assert!(bounds("SELECT x FROM t LIMIT 5 OFFSET 0"));
+        assert!(bounds("SELECT x FROM t\nLIMIT 5\nSETTINGS max_threads = 1"));
+        assert!(!bounds("SELECT x FROM t -- note LIMIT 5"));
+        assert!(!bounds("SELECT (SELECT 1 LIMIT 1)"));
+        assert!(!bounds("SELECT 1 UNION ALL SELECT 2 LIMIT 5"));
     }
 }
