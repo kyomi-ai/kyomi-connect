@@ -266,7 +266,12 @@ impl DatasourceProvider for PostgresProvider {
         // Execute the query with timeout
         let query_result = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_QUERY,
-            super::sqlx_common::fetch_all_with_columns(&self.pool, &paginated_sql, pg_columns),
+            super::sqlx_common::fetch_all_with_columns(
+                &self.pool,
+                &paginated_sql,
+                super::sqlx_common::Describe::Prepared,
+                pg_columns,
+            ),
         )
         .await;
 
@@ -404,6 +409,7 @@ impl DatasourceProvider for PostgresProvider {
                 total_rows,
                 chunk_size,
                 start,
+                super::sqlx_common::Describe::Prepared,
                 pg_columns,
                 |row: &sqlx::postgres::PgRow,
                  columns: &[ColumnInfo],

@@ -124,7 +124,7 @@ impl FlareDbProvider {
     }
 }
 
-/// A batch of no rows with the schema the server gave for the statement.
+/// The schema the server gave for the statement.
 fn result_schema(flight_info: FlightInfo) -> Result<Schema, String> {
     flight_info
         .try_decode_schema()

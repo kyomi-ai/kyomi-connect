@@ -281,7 +281,12 @@ impl DatasourceProvider for RedshiftProvider {
         // Execute with timeout
         let query_result = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_QUERY,
-            sqlx_common::fetch_all_with_columns(&self.pool, &paginated_sql, pg_columns),
+            sqlx_common::fetch_all_with_columns(
+                &self.pool,
+                &paginated_sql,
+                sqlx_common::Describe::Prepared,
+                pg_columns,
+            ),
         )
         .await;
 
@@ -393,6 +398,7 @@ impl DatasourceProvider for RedshiftProvider {
                 total_rows,
                 chunk_size,
                 start,
+                sqlx_common::Describe::Prepared,
                 pg_columns,
                 |row: &sqlx::postgres::PgRow,
                  columns: &[ColumnInfo],

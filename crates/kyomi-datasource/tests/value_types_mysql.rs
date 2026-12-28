@@ -190,6 +190,10 @@ async fn an_empty_result_has_the_columns_the_table_has_now() {
         columns.into_iter().map(|c| c.name).collect::<Vec<_>>()
     };
     assert_eq!(names().await, ["id", "old_name"]);
-    execute(db.as_ref(), "ALTER TABLE er_renamed RENAME COLUMN old_name TO new_name").await;
+    execute(
+        db.as_ref(),
+        "ALTER TABLE er_renamed RENAME COLUMN old_name TO new_name",
+    )
+    .await;
     assert_eq!(names().await, ["id", "new_name"]);
 }

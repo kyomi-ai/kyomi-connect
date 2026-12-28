@@ -259,7 +259,12 @@ impl DatasourceProvider for MySqlProvider {
         // Execute with timeout
         let query_result = tokio::time::timeout(
             crate::DATASOURCE_TIMEOUT_QUERY,
-            super::sqlx_common::fetch_all_with_columns(&self.pool, &paginated_sql, mysql_columns),
+            super::sqlx_common::fetch_all_with_columns(
+                &self.pool,
+                &paginated_sql,
+                super::sqlx_common::Describe::Afresh,
+                mysql_columns,
+            ),
         )
         .await;
 
@@ -396,6 +401,7 @@ impl DatasourceProvider for MySqlProvider {
                 total_rows,
                 chunk_size,
                 start,
+                super::sqlx_common::Describe::Afresh,
                 mysql_columns,
                 |row: &sqlx::mysql::MySqlRow,
                  columns: &[ColumnInfo],

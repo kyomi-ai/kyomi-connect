@@ -162,14 +162,28 @@ pub(crate) fn query_error_message(error: &sqlx::Error) -> String {
     }
 }
 
+/// How an empty result gets its columns from the statement.
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Describe {
+    /// From the statement the query left prepared on its connection. For
+    /// PostgreSQL and Redshift, where a query whose columns have changed
+    /// fails and is prepared again.
+    Prepared,
+    /// From a new prepare. MySQL answers such a query with the new columns but
+    /// keeps the old ones on the prepared statement.
+    Afresh,
+}
+
 /// Run `sql` and return its rows with their columns.
 ///
 /// A row carries its own column metadata. With no rows there is none to read,
-/// so the statement is prepared again for it.
+/// so it comes from the statement, as `describe` says.
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "redshift"))]
 pub(crate) async fn fetch_all_with_columns<DB>(
     pool: &sqlx::Pool<DB>,
     sql: &str,
+    describe: Describe,
     columns_of: fn(&[DB::Column]) -> Vec<ColumnInfo>,
 ) -> Result<(Vec<DB::Row>, Vec<ColumnInfo>), sqlx::Error>
 where
@@ -183,7 +197,7 @@ where
         .await?;
     let columns = match rows.first() {
         Some(row) => columns_of(row.columns()),
-        None => statement_columns(&mut conn, sql, columns_of).await?,
+        None => statement_columns(&mut conn, sql, describe, columns_of).await?,
     };
     Ok((rows, columns))
 }
@@ -192,15 +206,16 @@ where
 async fn statement_columns<DB>(
     conn: &mut DB::Connection,
     sql: &str,
+    describe: Describe,
     columns_of: fn(&[DB::Column]) -> Vec<ColumnInfo>,
 ) -> Result<Vec<ColumnInfo>, sqlx::Error>
 where
     DB: sqlx::Database + sqlx::HasStatementCache,
     for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
 {
-    // The query left its statement prepared on this connection, with the
-    // columns the tables had when it was first prepared (MySQL keeps them).
-    sqlx::Connection::clear_cached_statements(&mut *conn).await?;
+    if describe == Describe::Afresh {
+        sqlx::Connection::clear_cached_statements(&mut *conn).await?;
+    }
     let statement = sqlx::Executor::prepare(
         conn,
         sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql.to_string())),
@@ -224,6 +239,7 @@ where
 /// - `total_rows` — pre-computed total count (or None)
 /// - `chunk_size` — rows per batch event
 /// - `start` — timer started before the query began
+/// - `describe` — how an empty result gets its columns
 /// - `columns_of` — the column metadata of a row or a statement
 /// - `convert_row_arrow` — closure: `(&R, &[ColumnInfo], &mut ArrowResultBuilder)`
 ///   that appends column values and calls `builder.finish_row()`
@@ -235,6 +251,7 @@ pub(crate) async fn drive_sqlx_stream_arrow<DB, FR>(
     total_rows: Option<i64>,
     chunk_size: usize,
     start: Instant,
+    describe: Describe,
     columns_of: fn(&[DB::Column]) -> Vec<ColumnInfo>,
     convert_row_arrow: FR,
 ) where
@@ -324,7 +341,7 @@ pub(crate) async fn drive_sqlx_stream_arrow<DB, FR>(
                 if !columns_ready {
                     let described = tokio::time::timeout(
                         crate::DATASOURCE_TIMEOUT_QUERY,
-                        statement_columns(&mut conn, &sql, columns_of),
+                        statement_columns(&mut conn, &sql, describe, columns_of),
                     )
                     .await;
                     let columns = match described {
