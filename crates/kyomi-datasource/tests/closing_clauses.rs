@@ -1,12 +1,13 @@
-//! A query that ends in a clause that must stay last still runs: the row limit
-//! is written before the clause.
+//! A query that ends in a clause that must stay last still runs: a row limit
+//! is written before the clause. SQL Server's `FOR JSON` and `FOR XML` get
+//! none, so that their document is whole.
 //!
 //! Run with: `cargo test -p kyomi-datasource --test closing_clauses -- --ignored`.
 //! Servers are those of the `value_types_*` tests, overridden the same way.
 
 mod value_support;
 
-use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::array::{AsArray, RecordBatch};
 use arrow::ipc::reader::StreamReader;
 use futures_util::StreamExt;
 use kyomi_connect_protocol::ArrowStreamEvent;
