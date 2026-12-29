@@ -6,7 +6,11 @@
 
 mod value_support;
 
-use kyomi_datasource::provider::DatasourceProvider;
+use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::ipc::reader::StreamReader;
+use futures_util::StreamExt;
+use kyomi_connect_protocol::ArrowStreamEvent;
+use kyomi_datasource::provider::{DatasourceProvider, QueryStatus};
 use serde_json::json;
 use value_support::{env_or, provider, read};
 
@@ -63,11 +67,9 @@ async fn mysql_locking_clauses() {
     }
 }
 
-#[tokio::test]
-#[ignore]
-async fn sql_server_option_clause() {
+async fn sql_server() -> Box<dyn DatasourceProvider> {
     let port: u16 = env_or("KYOMI_TEST_SQLSERVER_PORT", "1434").parse().unwrap();
-    let db = provider(
+    provider(
         "sqlserver",
         json!({
             "host": "127.0.0.1",
@@ -80,7 +82,13 @@ async fn sql_server_option_clause() {
             "password": env_or("KYOMI_TEST_SQLSERVER_PASSWORD", "test_password"),
         }),
     )
-    .await;
+    .await
+}
+
+#[tokio::test]
+#[ignore]
+async fn sql_server_option_clause() {
+    let db = sql_server().await;
     for sql in [
         "SELECT name FROM sys.databases WHERE database_id = 1 OPTION (MAXDOP 1)",
         "SELECT name FROM sys.databases WHERE database_id = 1 ORDER BY name OPTION (MAXDOP 1)",
@@ -94,5 +102,64 @@ async fn sql_server_option_clause() {
         "SELECT name FROM sys.databases WHERE database_id = 1 FOR JSON AUTO OPTION (MAXDOP 1)",
     ] {
         returns(db.as_ref(), sql, 1).await;
+    }
+}
+
+/// The text of a `FOR JSON` or `FOR XML` result, which SQL Server sends as one
+/// or more rows, asked for with a limit of 5.
+async fn documents(db: &dyn DatasourceProvider, sql: &str) -> [String; 2] {
+    let joined = |batch: &RecordBatch| -> String {
+        batch
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .flatten()
+            .collect()
+    };
+
+    let result = db
+        .execute_query(sql, Some(5), None, false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        QueryStatus::Success,
+        "{sql}: {:?}",
+        result.error
+    );
+    let buffered = joined(&result.record_batch.unwrap());
+
+    let mut stream = db
+        .execute_query_stream_arrow(sql, Some(5), None, false, None)
+        .await
+        .unwrap();
+    let mut streamed = String::new();
+    while let Some(event) = stream.next().await {
+        if let ArrowStreamEvent::Batch { ipc_bytes, .. } =
+            event.unwrap_or_else(|e| panic!("{sql}: {e}"))
+        {
+            for batch in StreamReader::try_new(ipc_bytes.as_slice(), None).unwrap() {
+                streamed.push_str(&joined(&batch.unwrap()));
+            }
+        }
+    }
+    [buffered, streamed]
+}
+
+#[tokio::test]
+#[ignore]
+async fn sql_server_documents_are_whole() {
+    let db = sql_server().await;
+    // 10,000 rows.
+    let digits = "(VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9))";
+    let rows = format!(
+        "SELECT a.d + 10 * b.d + 100 * c.d + 1000 * e.d AS n \
+         FROM {digits} a(d) CROSS JOIN {digits} b(d) \
+         CROSS JOIN {digits} c(d) CROSS JOIN {digits} e(d)"
+    );
+    for (clause, mark) in [("FOR JSON PATH", "\"n\":"), ("FOR XML PATH", "<n>")] {
+        for text in documents(db.as_ref(), &format!("{rows} {clause}")).await {
+            assert_eq!(text.matches(mark).count(), 10_000, "{clause}");
+        }
     }
 }

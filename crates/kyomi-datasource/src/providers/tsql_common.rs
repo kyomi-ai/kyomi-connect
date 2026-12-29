@@ -95,25 +95,15 @@ pub(crate) fn apply_tsql_pagination(sql: &str, limit: u32, offset: u32) -> Strin
     }
 }
 
-/// [`apply_tsql_pagination`], written before the `FOR` and `OPTION` clauses,
-/// which must end the statement.
+/// [`apply_tsql_pagination`], written before an `OPTION` clause, which must
+/// end the statement.
+///
+/// A query that ends in `FOR JSON` or `FOR XML` is left as it is: its result is
+/// one document, and paging its rows would cut the document.
 fn paginate(sql: &str, limit: u32, offset: u32) -> String {
     match split_closing_clauses(sql, Dialect::TSql) {
         (_, "") => apply_tsql_pagination(sql, limit, offset),
-        // `FOR JSON` and `FOR XML` would take in the row numbers of the
-        // wrapper, so these are paged by an order instead.
-        (head, clauses) if clauses.to_ascii_uppercase().starts_with("FOR") => {
-            let order = if has_main_order_by(head) {
-                ""
-            } else {
-                " ORDER BY (SELECT NULL)"
-            };
-            let ordered = format!("{head}\n{order}");
-            format!(
-                "{}\n{clauses}",
-                apply_tsql_pagination(&ordered, limit, offset)
-            )
-        }
+        (_, clauses) if clauses.to_ascii_uppercase().starts_with("FOR") => sql.to_string(),
         (head, option) => format!(
             "{}\n{option}",
             // A line comment at the end of the query must not reach past it.
@@ -841,12 +831,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pagination_goes_before_a_for_clause() {
-        let sql = paginate("SELECT x FROM t FOR JSON PATH", 10, 0);
-        assert_eq!(
-            sql,
-            "SELECT x FROM t\n ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY\nFOR JSON PATH"
-        );
+    fn a_document_is_not_paged() {
+        for sql in [
+            "SELECT x FROM t FOR JSON PATH",
+            "SELECT DISTINCT x FROM t for xml auto",
+            "SELECT x FROM t ORDER BY x FOR JSON AUTO OPTION (MAXDOP 1)",
+        ] {
+            assert_eq!(paginate(sql, 10, 5), sql);
+        }
     }
 
     #[test]
