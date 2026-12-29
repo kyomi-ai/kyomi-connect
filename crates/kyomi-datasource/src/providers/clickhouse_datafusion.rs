@@ -160,10 +160,10 @@ impl DataFusionClickHouseProvider {
                 .wrap_connector(TunnelConnector(tunnel.transport_addr()));
             native_client(connector)
         } else {
-            direct_client(network, &host, port).await?
+            direct_client(network, &url).await?
         };
         #[cfg(not(feature = "ssh"))]
-        let client = direct_client(network, &host, port).await?;
+        let client = direct_client(network, &url).await?;
         let client = client
             .with_url(&url)
             .with_user(username)
@@ -436,13 +436,15 @@ impl DatasourceProvider for DataFusionClickHouseProvider {
 /// and connects on every connection.
 async fn direct_client(
     network: &NetworkPolicy,
-    host: &str,
-    port: u16,
+    url: &str,
 ) -> kyomi_connect_protocol::Result<Client> {
     if !network.is_restricted() {
         return Ok(Client::default());
     }
-    network.check_host(host, port).await?;
+    // Only the refusal is wanted: the connector below pins each connection.
+    let _ = network
+        .pin_http_url(reqwest::Client::builder(), url)
+        .await?;
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
         .https_or_http()

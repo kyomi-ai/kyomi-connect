@@ -193,10 +193,10 @@ impl ClickHouseProvider {
         let builder = if let Some(tunnel) = &ssh_tunnel {
             builder.no_proxy().proxy(tunnel.http_proxy()?)
         } else {
-            network.pin_http(builder, &host, port).await?
+            network.pin_http_url(builder, &base_url).await?
         };
         #[cfg(not(feature = "ssh"))]
-        let builder = network.pin_http(builder, &host, port).await?;
+        let builder = network.pin_http_url(builder, &base_url).await?;
         let client = builder.build().map_err(|e| {
             Error::Internal(format!(
                 "Failed to build ClickHouse HTTP client: {}",

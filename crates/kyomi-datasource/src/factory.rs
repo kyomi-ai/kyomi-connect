@@ -394,6 +394,12 @@ pub async fn check_datasource_hosts(
     connection_config: &serde_json::Value,
     network: &NetworkPolicy,
 ) -> kyomi_connect_protocol::Result<()> {
+    // A bad account name is refused whatever the policy, so it is never saved.
+    if *ds_type == DatasourceType::Snowflake
+        && let Some(account) = connection_config.get("account").and_then(|v| v.as_str())
+    {
+        crate::snowflake_account_url(account)?;
+    }
     if !network.is_restricted() {
         return Ok(());
     }
@@ -420,9 +426,16 @@ pub async fn check_datasource_hosts(
     }
     let text = |key: &str| connection_config.get(key).and_then(|v| v.as_str());
     let (host, port) = match ds_type {
+        DatasourceType::ClickHouse => {
+            // Judge where the request URL really goes, as the provider does.
+            let host = text("host").unwrap_or("localhost");
+            return network
+                .pin_http_url(reqwest::Client::builder(), &format!("http://{host}:{port}"))
+                .await
+                .map(|_| ());
+        }
         DatasourceType::Postgres
         | DatasourceType::MySQL
-        | DatasourceType::ClickHouse
         | DatasourceType::SqlServer
         | DatasourceType::FlareDb => (text("host").unwrap_or("localhost").to_string(), port),
         DatasourceType::Redshift => match text("host") {
@@ -449,7 +462,7 @@ pub async fn check_datasource_hosts(
                 return network
                     .pin_http_url(
                         reqwest::Client::builder(),
-                        &format!("https://{account}.snowflakecomputing.com"),
+                        &crate::snowflake_account_url(account)?,
                     )
                     .await
                     .map(|_| ());
@@ -652,13 +665,6 @@ mod tests {
             serde_json::json!({"server_hostname": host, "http_path": "/sql/1.0/warehouses/abc"}),
             serde_json::json!({"access_token": "t"}),
         ));
-        #[cfg(feature = "snowflake")]
-        out.push((
-            DatasourceType::Snowflake,
-            // A configured value that bends the URL toward `host`.
-            serde_json::json!({"account": format!("{host}:{port}/x#")}),
-            serde_json::json!({"oauth_access_token": "t"}),
-        ));
         out
     }
 
@@ -701,6 +707,102 @@ mod tests {
                 err.to_string(),
                 crate::net_policy::ADDRESS_REFUSED,
                 "{ds_type}"
+            );
+        }
+    }
+
+    // Snowflake's host is always under snowflakecomputing.com, so it cannot be
+    // a literal address and has its own tests here.
+    #[cfg(feature = "snowflake")]
+    #[tokio::test]
+    async fn a_snowflake_account_host_that_resolves_inside_is_refused() {
+        let policy = NetworkPolicy::restricted(public_only)
+            .with_resolver(std::sync::Arc::new(ResolvesInside));
+        let config = serde_json::json!({"account": "xy12345"});
+        let creds = serde_json::json!({"oauth_access_token": "t"});
+
+        let saved = check_datasource_hosts(&DatasourceType::Snowflake, &config, &policy).await;
+        let created = create_provider_with_network(
+            &DatasourceType::Snowflake,
+            &config,
+            &creds,
+            None,
+            &policy,
+        )
+        .await
+        .map(|_| ());
+
+        for result in [saved, created] {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                crate::net_policy::ADDRESS_REFUSED
+            );
+        }
+    }
+
+    #[cfg(feature = "snowflake")]
+    #[tokio::test]
+    async fn a_bad_snowflake_account_is_refused_when_saving_and_connecting() {
+        let config = serde_json::json!({"account": "my/account"});
+        let creds = serde_json::json!({"username": "u", "password": "p"});
+        let network = NetworkPolicy::unrestricted();
+
+        let saved = check_datasource_hosts(&DatasourceType::Snowflake, &config, &network).await;
+        let created = create_provider_with_network(
+            &DatasourceType::Snowflake,
+            &config,
+            &creds,
+            None,
+            &network,
+        )
+        .await
+        .map(|_| ());
+
+        for result in [saved, created] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("account name is not valid"), "{error}");
+        }
+    }
+
+    /// Resolves every name to one public address.
+    #[cfg(feature = "clickhouse")]
+    struct ResolvesOutside;
+
+    #[cfg(feature = "clickhouse")]
+    #[async_trait::async_trait]
+    impl crate::net_policy::Resolver for ResolvesOutside {
+        async fn resolve(
+            &self,
+            _host: &str,
+            port: u16,
+        ) -> std::io::Result<Vec<std::net::SocketAddr>> {
+            Ok(vec![std::net::SocketAddr::from(([93, 184, 216, 34], port))])
+        }
+    }
+
+    #[cfg(feature = "clickhouse")]
+    #[tokio::test]
+    async fn the_clickhouse_address_check_judges_the_url_the_provider_dials() {
+        let policy = NetworkPolicy::restricted(public_only)
+            .with_resolver(std::sync::Arc::new(ResolvesOutside));
+        let config = serde_json::json!({"host": "127.0.0.1:1/x", "port": 8123});
+        let creds = serde_json::json!({"username": "u", "password": "p"});
+
+        let saved = check_datasource_hosts(&DatasourceType::ClickHouse, &config, &policy).await;
+        let created = create_provider_with_network(
+            &DatasourceType::ClickHouse,
+            &config,
+            &creds,
+            None,
+            &policy,
+        )
+        .await
+        .map(|_| ());
+
+        for result in [saved, created] {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                crate::net_policy::ADDRESS_REFUSED
             );
         }
     }

@@ -108,7 +108,10 @@ pub async fn ensure_valid_oauth_credentials_with_network(
     let Some(refresh_token) = refresh_token else {
         return Ok(credentials.clone());
     };
-    let client = match user_typed_host_url(ds_type, connection_config) {
+    let client = match user_typed_host_url(ds_type, connection_config)? {
+        Some(url) if *ds_type == DatasourceType::Snowflake => {
+            crate::snowflake_account::snowflake_http_client(network, &url).await?
+        }
         Some(url) => crate::network_http_client(network, &url).await?,
         None => crate::http_client()?,
     };
@@ -157,18 +160,22 @@ pub async fn ensure_valid_oauth_credentials_with_network(
 
 /// The base URL of the host a user typed for this datasource type, if its token
 /// endpoint lives on it (Snowflake account, Databricks workspace).
-fn user_typed_host_url(ds_type: &DatasourceType, connection_config: &Value) -> Option<String> {
-    match ds_type {
+fn user_typed_host_url(
+    ds_type: &DatasourceType,
+    connection_config: &Value,
+) -> kyomi_connect_protocol::Result<Option<String>> {
+    Ok(match ds_type {
         DatasourceType::Snowflake => connection_config
             .get("account")
             .and_then(|v| v.as_str())
-            .map(|account| format!("https://{account}.snowflakecomputing.com")),
+            .map(crate::snowflake_account_url)
+            .transpose()?,
         DatasourceType::Databricks => connection_config
             .get("server_hostname")
             .and_then(|v| v.as_str())
             .map(|host| format!("https://{host}")),
         _ => None,
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +346,10 @@ async fn refresh_snowflake(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let url = format!("https://{account}.snowflakecomputing.com/oauth/token-request");
+    let url = format!(
+        "{}/oauth/token-request",
+        crate::snowflake_account_url(account)?
+    );
 
     let params = [
         ("grant_type", "refresh_token"),
@@ -935,6 +945,38 @@ mod tests {
         assert_eq!(result, creds);
     }
 
+    struct ResolvesInside;
+
+    #[async_trait::async_trait]
+    impl crate::net_policy::Resolver for ResolvesInside {
+        async fn resolve(
+            &self,
+            _host: &str,
+            port: u16,
+        ) -> std::io::Result<Vec<std::net::SocketAddr>> {
+            Ok(vec![std::net::SocketAddr::from(([10, 0, 0, 1], port))])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_snowflake_account_is_not_sent_a_refresh() {
+        let creds = serde_json::json!({
+            "oauth_access_token": "expired",
+            "oauth_refresh_token": "refresh-token",
+            "oauth_token_expiry": "2000-01-01T00:00:00Z",
+        });
+        let config = serde_json::json!({"account": "my/account"});
+
+        let err = ensure_valid_oauth_credentials(&creds, &config, &DatasourceType::Snowflake)
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("account name is not valid"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn restricted_policy_refuses_a_private_snowflake_refresh_host() {
         let creds = serde_json::json!({
@@ -942,9 +984,9 @@ mod tests {
             "oauth_refresh_token": "refresh-token",
             "oauth_token_expiry": "2000-01-01T00:00:00Z",
         });
-        // The account becomes a URL host; a port/path break-out names 127.0.0.1.
-        let config = serde_json::json!({"account": "127.0.0.1:443/x#"});
-        let policy = NetworkPolicy::restricted(|ip| !ip.is_loopback());
+        let config = serde_json::json!({"account": "xy12345"});
+        let policy = NetworkPolicy::restricted(|ip| ip != std::net::IpAddr::from([10, 0, 0, 1]))
+            .with_resolver(std::sync::Arc::new(ResolvesInside));
         let err = ensure_valid_oauth_credentials_with_network(
             &creds,
             &config,
