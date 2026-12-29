@@ -5,6 +5,7 @@
 //! - Error line parsing (`Line N` pattern)
 //! - Column type mapping from [`tiberius::ColumnType`] to [`SimpleType`]
 
+use super::sql_clauses::{Dialect, split_closing_clauses};
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -91,6 +92,23 @@ pub(crate) fn apply_tsql_pagination(sql: &str, limit: u32, offset: u32) -> Strin
             ) AS _outer \
             WHERE _row_num > {offset} AND _row_num <= {end}"
         )
+    }
+}
+
+/// [`apply_tsql_pagination`], written before an `OPTION` clause, which must
+/// end the statement.
+///
+/// A query that ends in `FOR JSON` or `FOR XML` is left as it is: its result is
+/// one document, and paging its rows would cut the document.
+fn paginate(sql: &str, limit: u32, offset: u32) -> String {
+    match split_closing_clauses(sql, Dialect::TSql) {
+        (_, "") => apply_tsql_pagination(sql, limit, offset),
+        (_, clauses) if clauses.to_ascii_uppercase().starts_with("FOR") => sql.to_string(),
+        (head, option) => format!(
+            "{}\n{option}",
+            // A line comment at the end of the query must not reach past it.
+            apply_tsql_pagination(&format!("{head}\n"), limit, offset)
+        ),
     }
 }
 
@@ -398,7 +416,7 @@ pub(crate) async fn execute_tds_stream_arrow(
 
         let paginated_sql =
             if is_select && !sql_upper.contains("OFFSET") && !sql_upper.contains("TOP") {
-                apply_tsql_pagination(&sql_stripped, effective_limit, effective_offset)
+                paginate(&sql_stripped, effective_limit, effective_offset)
             } else {
                 sql_stripped.clone()
             };
@@ -631,7 +649,7 @@ pub(crate) async fn execute_tds_query(
 
     let paginated_sql = if is_select && !sql_upper.contains("OFFSET") && !sql_upper.contains("TOP")
     {
-        apply_tsql_pagination(sql_stripped, effective_limit, effective_offset)
+        paginate(sql_stripped, effective_limit, effective_offset)
     } else {
         sql_stripped.to_string()
     };
@@ -811,6 +829,29 @@ async fn get_tds_total_count(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_document_is_not_paged() {
+        for sql in [
+            "SELECT x FROM t FOR JSON PATH",
+            "SELECT DISTINCT x FROM t for xml auto",
+            "SELECT x FROM t ORDER BY x FOR JSON AUTO OPTION (MAXDOP 1)",
+        ] {
+            assert_eq!(paginate(sql, 10, 5), sql);
+        }
+    }
+
+    #[test]
+    fn pagination_goes_before_an_option_clause() {
+        let sql = paginate("SELECT x FROM t ORDER BY x OPTION (MAXDOP 1)", 10, 0);
+        assert!(
+            sql.ends_with("FETCH NEXT 10 ROWS ONLY\nOPTION (MAXDOP 1)"),
+            "{sql}"
+        );
+        let sql = paginate("SELECT x FROM t -- c\nOPTION (MAXDOP 1)", 10, 0);
+        assert!(sql.contains("-- c\n) AS _inner"), "{sql}");
+        assert!(sql.ends_with("\nOPTION (MAXDOP 1)"), "{sql}");
+    }
     use crate::type_mapping::map_tds_type;
 
     /// Get a human-readable type name from a [`tiberius::ColumnType`].

@@ -595,7 +595,12 @@ impl DatasourceProvider for SnowflakeProvider {
     ) -> kyomi_connect_protocol::Result<QueryResult> {
         let start = Instant::now();
 
-        let prepared = super::sqlx_common::prepare_query(sql, limit, offset);
+        let prepared = super::sqlx_common::prepare_query(
+            sql,
+            limit,
+            offset,
+            super::sql_clauses::Dialect::Snowflake,
+        );
 
         // Get total count if requested
         let total_rows = if prepared.is_select && include_total {

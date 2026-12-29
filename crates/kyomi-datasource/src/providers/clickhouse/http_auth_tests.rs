@@ -32,18 +32,31 @@ async fn authenticated_response(server: &MockServer, sql: &str, body: &str, pass
 #[tokio::test]
 async fn every_http_path_authenticates_without_url_credentials() {
     let server = MockServer::start().await;
-    authenticated_response(&server, "SELECT timezone()", "Europe/Paris", PASSWORD).await;
+    Mock::given(method("POST"))
+        .and(header("X-ClickHouse-User", USERNAME))
+        .and(header("X-ClickHouse-Key", PASSWORD))
+        .and(body_string("SELECT timezone()"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-ClickHouse-Timezone", "Europe/Paris")
+                .set_body_string("Europe/Paris"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
     authenticated_response(&server, "SELECT 1", "1", PASSWORD).await;
+    // Asked before each query.
+    Mock::given(method("POST"))
+        .and(header("X-ClickHouse-User", USERNAME))
+        .and(header("X-ClickHouse-Key", PASSWORD))
+        .and(body_string(stream_settings::SETTINGS_QUERY))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("output_format_json_quote_denormals=0=0\n"),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
     authenticated_response(&server, "EXPLAIN SELECT 1", "ok", PASSWORD).await;
-    // Asked once per connection, however many queries follow.
-    authenticated_response(
-        &server,
-        "SELECT readonly FROM system.settings \
-         WHERE name = 'output_format_json_quote_denormals'",
-        "0\n",
-        PASSWORD,
-    )
-    .await;
     let response = r#"{"meta":[{"name":"name","type":"String"}],"data":[["fixture_db"]]}"#;
     // Query, discovery and streaming share this JSON response, while auth is required.
     Mock::given(method("POST"))
@@ -95,7 +108,7 @@ async fn every_http_path_authenticates_without_url_credentials() {
     assert_eq!(batches, 1);
     assert!(completed);
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 9);
     for request in requests {
         let params: Vec<_> = request.url.query_pairs().collect();
         assert!(
@@ -207,4 +220,13 @@ async fn redirects_cannot_forward_authentication_headers() {
     assert!(stream.next().await.unwrap().is_err());
     assert_eq!(origin.received_requests().await.unwrap().len(), 5);
     assert!(destination.received_requests().await.unwrap().is_empty());
+}
+
+/// A profile with `extremes` adds the row twice more after a blank line.
+#[tokio::test]
+async fn the_timezone_is_read_under_extremes() {
+    let server = MockServer::start().await;
+    authenticated_response(&server, "SELECT timezone()", "UTC\n\nUTC\nUTC\n", "").await;
+    let provider = provider(&server.uri(), "").await;
+    assert!(provider.server_tz_is_utc);
 }
