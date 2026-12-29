@@ -162,11 +162,8 @@ impl SnowflakeProvider {
             .and_then(|v| v.as_str())
             .map(String::from);
 
-        let client = crate::network_http_client(
-            network,
-            &format!("https://{account}.snowflakecomputing.com"),
-        )
-        .await?;
+        let account_url = crate::snowflake_account_url(&account)?;
+        let client = crate::snowflake_account::snowflake_http_client(network, &account_url).await?;
 
         // Determine auth method: OAuth > Key-pair > Password
         let oauth_token = credentials
@@ -239,13 +236,14 @@ impl SnowflakeProvider {
                 "Connecting to Snowflake (password)"
             );
 
-            let session_token = login_password(&client, &account, username, password).await?;
+            let session_token =
+                login_password(&client, &account_url, &account, username, password).await?;
             (session_token, AuthType::SessionOrOAuth)
         };
 
         Ok(Self {
             client,
-            api_base: format!("https://{account}.snowflakecomputing.com"),
+            api_base: account_url,
             token,
             auth_type,
             warehouse,
@@ -343,7 +341,8 @@ impl SnowflakeProvider {
                 return self.poll_statement(handle).await;
             }
             if let Some(status_url) = statement_status {
-                return self.poll_statement_url(status_url).await;
+                let url = status_url_on_account(&self.api_base, status_url)?;
+                return self.poll_statement_url(url.as_str()).await;
             }
             return Err(Error::Internal(
                 "Snowflake response missing statementHandle".into(),
@@ -439,6 +438,22 @@ impl SnowflakeProvider {
             return Ok(body);
         }
     }
+}
+
+/// The status address of a statement that came without a handle, resolved
+/// against the account's origin. Refused unless it stays on that origin.
+fn status_url_on_account(account_url: &str, status_url: &str) -> Result<reqwest::Url, Error> {
+    let account = reqwest::Url::parse(account_url)
+        .map_err(|e| Error::Internal(format!("Invalid Snowflake account address: {e}")))?;
+    account
+        .join(status_url)
+        .ok()
+        .filter(|url| url.origin() == account.origin())
+        .ok_or_else(|| {
+            Error::Internal(
+                "Snowflake gave a status address that is not on the account's host".into(),
+            )
+        })
 }
 
 const MISSING_HANDLE: &str = "Snowflake: missing statementHandle for multi-partition fetch";
@@ -1307,11 +1322,12 @@ fn export_unencrypted_pkcs8_pem(
 /// REST API calls.
 async fn login_password(
     client: &reqwest::Client,
+    account_url: &str,
     account: &str,
     username: &str,
     password: &str,
 ) -> kyomi_connect_protocol::Result<String> {
-    let url = format!("https://{account}.snowflakecomputing.com/session/v1/login-request");
+    let url = format!("{account_url}/session/v1/login-request");
 
     let body = serde_json::json!({
         "data": {
@@ -1556,6 +1572,9 @@ fn snowflake_epoch_micros(value: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod partial_results_tests;
+
+#[cfg(test)]
+mod poll_tests;
 
 #[cfg(test)]
 mod tests {

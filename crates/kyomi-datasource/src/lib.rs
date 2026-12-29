@@ -28,6 +28,7 @@ pub mod provider;
 pub mod providers;
 #[cfg(all(unix, any(feature = "postgres", feature = "mysql", feature = "ssh")))]
 mod relay;
+mod snowflake_account;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 mod sqlx;
 #[cfg(feature = "ssh")]
@@ -53,6 +54,7 @@ pub use provider::{
     ColumnInfo, DatasourceProvider, DiscoveryResult, DryRunResult, QueryResult, QueryStatus,
     SimpleType,
 };
+pub use snowflake_account::snowflake_account_url;
 pub use stream::{make_arrow_stream_channel, query_result_to_arrow_stream};
 
 // ---------------------------------------------------------------------------
